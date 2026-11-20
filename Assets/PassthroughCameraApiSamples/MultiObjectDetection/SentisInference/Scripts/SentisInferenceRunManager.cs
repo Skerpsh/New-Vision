@@ -175,11 +175,6 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             // keeps the GPU busy, and text and edges turn mushy. Detection adapts to the GPU instead (see AdaptLayersPerFrame);
             // RenderQuality only steps the resolution back if frames drop anyway.
             gameObject.AddComponent<RenderQuality>();
-            // Hands keep tracking (with plausible poses) when they leave the cameras' view, e.g. low by the hip
-            if (OVRManager.instance != null)
-            {
-                OVRManager.instance.wideMotionModeHandPosesEnabled = true;
-            }
 
             // Hide the boundary (Guardian) so you can walk around freely, e.g. outdoors. Works while passthrough is on;
             // needs 'Boundary Visibility Support' in the project config (New Vision > Apply App Settings).
