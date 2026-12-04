@@ -56,7 +56,11 @@ Shader "NewVision/HandRim"
         {
             float along = dot(worldPos - _WristPos.xyz, _ArmDir.xyz);
             float t = saturate((along - _FadeStart) / max(1e-4, _FadeEnd - _FadeStart));
-            return 1.0 - t * t * (3.0 - 2.0 * t);
+            // Eased at both ends (no visible start of the gradient on the palm) and weighted to fade early:
+            // the eye reads alpha steps near the end of a fade much more than near the start
+            float s = t * t * (3.0 - 2.0 * t);
+            // No skeleton yet (zero direction): no forearm fade at all
+            return dot(_ArmDir.xyz, _ArmDir.xyz) < 0.5 ? 1.0 : pow(1.0 - s, 1.6);
         }
 
         v2f vert(appdata v)
@@ -102,7 +106,9 @@ Shader "NewVision/HandRim"
             {
                 float facing = saturate(dot(normalize(i.worldNormal), normalize(i.viewDir)));
                 float rim = pow(1.0 - facing, _RimPower);
-                float alpha = saturate(_FillAlpha + rim * _RimAlpha) * ArmFade(i.worldPos) * _Fade;
+                // The rim fades a little faster than the fill, so the cut end of the mesh never shows as a bright ring
+                float arm = ArmFade(i.worldPos);
+                float alpha = saturate(_FillAlpha * arm + rim * _RimAlpha * arm * arm) * _Fade;
                 return fixed4(_RimColor.rgb, alpha);
             }
             ENDCG

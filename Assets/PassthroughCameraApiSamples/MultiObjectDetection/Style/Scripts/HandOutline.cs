@@ -35,9 +35,9 @@ namespace PassthroughCameraSamples.MultiObjectDetection
         private const float LowConfidenceAlpha = 0.3f;
 
         // The gradient: this long, ending a few mm before the end of the mesh, starting no further in than the palm heel
-        private const float GradientLength = 0.07f;
-        private const float EndInset = 0.004f;
-        private const float EarliestStart = -0.03f;
+        private const float GradientLength = 0.11f;
+        private const float EndInset = 0.002f;
+        private const float EarliestStart = -0.065f;   // from the middle of the palm heel
 
         private class Hand
         {
@@ -47,7 +47,7 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             public MaterialPropertyBlock Block;
             public float Alpha;
             public bool Measured;
-            public float FadeStart = -0.01f;
+            public float FadeStart = -0.06f;   // until measured: a long gradient from mid-palm
             public float FadeEnd = 0.035f;
         }
 

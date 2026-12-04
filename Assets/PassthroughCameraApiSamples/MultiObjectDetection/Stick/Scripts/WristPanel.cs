@@ -155,7 +155,7 @@ namespace PassthroughCameraSamples.MultiObjectDetection
         private readonly Button[] m_findButtons = new Button[ClassRows * 2];
         private int m_findPage;
         private IReadOnlyList<ObjectMemory.Spot> m_findList = Array.Empty<ObjectMemory.Spot>();
-        // Markers page (SPECTRE): the user's own markers first, then remembered objects
+        // Markers page (SPECTRE): the user's own markers
         private Text m_marksHeader;
         private readonly Button[] m_markButtons = new Button[ClassRows * 2];
         private int m_marksPage;
@@ -531,7 +531,7 @@ namespace PassthroughCameraSamples.MultiObjectDetection
                 var target = m_nv.Memory.Target;
                 m_findHeader.text = NvStyle.Decode(target != null
                     ? $"VISION > FIND  {target.Name.ToUpperInvariant()}  //  {m_nv.Memory.DistanceTo(target):0.0}M"
-                    : $"VISION > FIND  {m_findList.Count} SEEN  //  PAGE {m_findPage + 1}/{FindPages}", decode);
+                    : $"VISION > FIND  {m_findList.Count} MARKERS  //  PAGE {m_findPage + 1}/{FindPages}", decode);
                 m_findHeader.color = NvStyle.Accent;
             }
 
@@ -573,7 +573,7 @@ namespace PassthroughCameraSamples.MultiObjectDetection
                 : "NO STICK  //  SERVICE > RELINK",
             Page.Sys => $"UP {Time.realtimeSinceStartup / 60f:0}M  //  MODEL {m_nv.ModelNames[m_nv.GetModel()]}  //  {SystemInfo.systemMemorySize / 1024}GB",
             Page.Classes => "TAP A CLASS TO SWITCH IT",
-            Page.Find => m_nv.Memory != null && m_nv.Memory.Target != null ? "TAP AGAIN OR STOP TO END" : "TAP AN OBJECT TO FIND IT",
+            Page.Find => m_nv.Memory != null && m_nv.Memory.Target != null ? "TAP AGAIN OR STOP TO END" : "TAP A MARKER TO FIND IT",
             Page.Sight => m_nv.Scan != null && m_nv.Scan.Enabled ? "LOOK AT A SPOT, RAISE THE WRIST, MARK" : ScanVision.ModeName + " IS OFF",
             Page.Marks => "TAP A MARKER, THEN RENAME OR DELETE",
             _ => ""
@@ -1143,7 +1143,7 @@ namespace PassthroughCameraSamples.MultiObjectDetection
                     }
                 });
 
-            AddSection("OBJECTS", () => $"IN VIEW {ConfirmedObjects()}  //  SEEN {(m_nv.Memory != null ? m_nv.Memory.Count : 0)}");
+            AddSection("OBJECTS", () => $"IN VIEW {ConfirmedObjects()}  //  MARKERS {(m_nv.Memory != null ? m_nv.Memory.Count : 0)}");
             AddRow(120f, 3,
                 new Spec
                 {
@@ -1160,7 +1160,7 @@ namespace PassthroughCameraSamples.MultiObjectDetection
                         return memory == null ? "--" : memory.Target != null ? memory.Target.Name.ToUpperInvariant() : memory.Count.ToString();
                     },
                     On = () => m_nv.Memory != null && m_nv.Memory.Count > 0,
-                    Hint = "LEAD ME BACK TO SOMETHING I SAW",
+                    Hint = "LEAD ME TO ONE OF MY MARKERS",
                     Press = OpenFind
                 },
                 new Spec
@@ -1337,7 +1337,7 @@ namespace PassthroughCameraSamples.MultiObjectDetection
                 {
                     Caption = "MARK", Value = () => "NEW",
                     Available = () => m_nv.Scan != null && m_nv.Scan.Enabled,
-                    Hint = "PUT A MARKER WHERE THE CROSSHAIR IS",
+                    Hint = "MARK THE CROSSHAIR SPOT OR THE OBJECT IT SNAPPED TO",
                     Press = NewMarker
                 },
                 new Spec
@@ -1356,7 +1356,7 @@ namespace PassthroughCameraSamples.MultiObjectDetection
                 },
                 new Spec
                 {
-                    Caption = "LIST", Opens = true, Value = () => (m_nv.Memory != null ? m_nv.Memory.Count : 0).ToString(),
+                    Caption = "LIST", Opens = true, Value = () => UserMarkerCount().ToString(),
                     Hint = "ALL MARKERS, PICK ONE BY HAND",
                     Press = () =>
                     {
@@ -1373,14 +1373,16 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             {
                 return;
             }
-            if (!m_nv.Scan.TryGetAim(out var point))
+            if (!m_nv.Scan.TryGetAim(out var point, out var objectClass))
             {
-                ShowMessage("LOOK AT A SURFACE FIRST");
+                ShowMessage("LOOK AT A SURFACE OR AN OBJECT FIRST");
                 return;
             }
-            NvKeyboard.Open("NEW MARKER  //  NAME IT", "", name =>
+            // On a detected object the name starts as its class (edit or just press OK)
+            var title = objectClass.Length > 0 ? $"MARK {objectClass.ToUpperInvariant()}  //  NAME IT" : "NEW MARKER  //  NAME IT";
+            NvKeyboard.Open(title, objectClass.ToUpperInvariant(), name =>
             {
-                var spot = m_nv.Memory.AddUser(name, point);
+                var spot = m_nv.Memory.AddUser(name, point, objectClass);
                 m_nv.Scan.Target = spot;
                 ShowMessage("MARKED " + name.ToUpperInvariant());
             }, () => ShowMessage("MARK CANCELLED"));
@@ -1431,13 +1433,6 @@ namespace PassthroughCameraSamples.MultiObjectDetection
                 foreach (var spot in m_nv.Memory.Sorted())
                 {
                     if (spot.User)
-                    {
-                        m_marksList.Add(spot);
-                    }
-                }
-                foreach (var spot in m_nv.Memory.Sorted())
-                {
-                    if (!spot.User)
                     {
                         m_marksList.Add(spot);
                     }
@@ -1495,7 +1490,7 @@ namespace PassthroughCameraSamples.MultiObjectDetection
         private string MarkText(int slot)
         {
             var spot = MarkSpot(slot);
-            return spot == null ? "" : $"{(spot.User ? "+ " : "")}{spot.Name.ToUpperInvariant()}  {m_nv.Memory.DistanceTo(spot):0.0}M";
+            return spot == null ? "" : $"{spot.Name.ToUpperInvariant()}  {m_nv.Memory.DistanceTo(spot):0.0}M";
         }
 
         private void PickMark(int slot)
@@ -1847,7 +1842,7 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             AddSection("SESSION");
             AddRow(64f, 3,
                 Stat("IN VIEW", () => m_nv.GetDetecting() ? ConfirmedObjects().ToString() : "OFF"),
-                Stat("SEEN", () => m_nv.Memory != null ? m_nv.Memory.Count.ToString() : "--"),
+                Stat("MARKS", () => m_nv.Memory != null ? m_nv.Memory.Count.ToString() : "--"),
                 Stat("GEMINI", () => ObjectInfoLookup.LastAnswerSeconds > 0f ? $"{ObjectInfoLookup.LastAnswerSeconds:0.0}S" : "--"));
 
             AddSection("LOOK");
@@ -1962,7 +1957,7 @@ namespace PassthroughCameraSamples.MultiObjectDetection
 
             var barTop = top + ClassRows * (rowHeight + rowGap) + 4f;
             var labels = new[] { "<", ">", "STOP", "CLEAR", "BACK" };
-            var hints = new[] { "PREVIOUS PAGE", "NEXT PAGE", "STOP LEADING ME", "FORGET EVERYTHING  //  PRESS TWICE", "BACK TO VISION" };
+            var hints = new[] { "PREVIOUS PAGE", "NEXT PAGE", "STOP LEADING ME", "DELETE ALL MARKERS  //  PRESS TWICE", "BACK TO VISION" };
             var actions = new Action[]
             {
                 () => { m_findPage = (m_findPage + FindPages - 1) % FindPages; m_pageChangedAt = Time.time; },
@@ -1972,7 +1967,7 @@ namespace PassthroughCameraSamples.MultiObjectDetection
                 {
                     m_nv.Memory?.Clear();
                     m_findList = Array.Empty<ObjectMemory.Spot>();
-                    ShowMessage("MEMORY CLEARED");
+                    ShowMessage("ALL MARKERS DELETED");
                 }),
                 () => ShowPage(Page.Vision)
             };
@@ -1995,7 +1990,7 @@ namespace PassthroughCameraSamples.MultiObjectDetection
         private string FindText(int slot)
         {
             var spot = FindSpot(slot);
-            return spot == null ? "" : $"{spot.Name.ToUpperInvariant()}  {ObjectMemory.Age(spot)}  {m_nv.Memory.DistanceTo(spot):0.0}M";
+            return spot == null ? "" : $"{spot.Name.ToUpperInvariant()}  {m_nv.Memory.DistanceTo(spot):0.0}M";
         }
 
         private void PickFind(int slot)

@@ -15,7 +15,7 @@ namespace PassthroughCameraSamples.MultiObjectDetection
     /// marker with how long ago. Turning it on sends a wave from the head that reveals the grid; PING sends another
     /// ring of light; turning it off pulls the grid back in. The stick shows "SPECTRE ON" / "SPECTRE OFF" (no beep).
     /// The grid on surfaces (outline of walls and things) and the grid in the air switch on and off separately.
-    /// Markers (live detections, remembered objects and the user's own) are shown only in this mode. The marker you
+    /// Markers are only the user's own (nothing is marked automatically) and are shown only in this mode. The marker you
     /// look at is targeted (brighter, in brackets) so the panel can rename or delete it; MARK puts a new one where the
     /// small crosshair is (the depth-map point you look at). Both freeze while the wrist panel or the keyboard is up,
     /// since raising the wrist moves the gaze.
@@ -43,9 +43,6 @@ namespace PassthroughCameraSamples.MultiObjectDetection
         private const float PassthroughBrightness = -0.08f;
         private const float PassthroughContrast = 0.12f;
 
-        private const int MaxLiveMarkers = 8;
-        private const int MaxMemoryMarkers = 6;
-        private const float MemoryMarkerRange = 8f;
         private const float MarkerUnits = 100f;
         private const float MarkerAngleDeg = 2.2f;
         private const int MaxUserMarkers = 16;
@@ -54,6 +51,7 @@ namespace PassthroughCameraSamples.MultiObjectDetection
         private const float TargetHoldSeconds = 1.5f; // ...and stays targeted this long after the gaze leaves it
         private const float AimInterval = 1f / 15f;   // depth raycasts for the crosshair, per second
         private const float AimRange = 8f;
+        private const float SnapAngleDeg = 7f;        // a detected object this close to the gaze takes the crosshair
 
         public static readonly float[] CellSizes = { 0.25f, 0.5f, 1f };
         public static readonly string[] CellNames = { "25CM", "50CM", "1M" };
@@ -118,6 +116,8 @@ namespace PassthroughCameraSamples.MultiObjectDetection
         private float m_aimAt = -10f;
         private RectTransform m_crosshair;
         private Image[] m_crosshairBars;
+        private Text m_crosshairLabel;
+        private string m_aimClass = "";   // the detected object the crosshair snapped to, "" for a plain surface
         private ObjectMemory.Spot m_target;
         private float m_targetSeenAt = -10f;
 
@@ -193,12 +193,18 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             }
         }
 
-        /// <summary>Where MARK puts a new marker: the depth-map point under the crosshair, if there is one.</summary>
-        public bool TryGetAim(out Vector3 point)
+        /// <summary>
+        /// Where MARK puts a new marker: a detected object near the middle of the view (its class comes along, so FIND
+        /// can report it found again), else the depth-map point under the crosshair.
+        /// </summary>
+        public bool TryGetAim(out Vector3 point, out string objectClass)
         {
             point = m_aim;
+            objectClass = m_aimClass;
             return m_aimValid && Time.time - m_aimAt < 3f;
         }
+
+        public bool TryGetAim(out Vector3 point) => TryGetAim(out point, out _);
 
         /// <summary>Frozen while the wrist panel or the keyboard is up: raising the wrist moves the gaze.</summary>
         private static bool Frozen => WristPanel.IsVisible || NvKeyboard.IsOpen;
@@ -619,62 +625,26 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             public Text Label;
         }
 
+        /// <summary>Only the user's own markers: nothing is marked automatically (detections and memory stay unmarked).</summary>
         private void UpdateMarkers(bool show)
         {
             var used = 0;
-            if (show)
+            if (show && m_memory != null)
             {
-                var accent = NvStyle.Accent;
                 var target = Target;
-                var live = 0;
-                foreach (var box in m_ui.m_boxDrawn)
+                foreach (var spot in m_memory.Sorted())
                 {
-                    if (live >= MaxLiveMarkers)
-                    {
-                        break;
-                    }
-                    if (!box.Confirmed || string.IsNullOrEmpty(box.ClassName))
+                    if (!spot.User)
                     {
                         continue;
                     }
-                    // The targeted remembered spot of this very object is drawn instead (in brackets)
-                    if (target != null && !target.User && target.Name == box.ClassName &&
-                        Vector3.Distance(target.Position, box.TargetPosition) < 0.6f)
+                    var targeted = spot == target;
+                    if ((used >= MaxUserMarkers || m_memory.DistanceTo(spot) > UserMarkerRange) && !targeted)
                     {
                         continue;
                     }
-                    var distance = Vector3.Distance(m_head.position, box.TargetPosition);
-                    Place(used++, box.TargetPosition, $"{box.ClassName.ToUpperInvariant()}  {distance:0.0}M", accent, 1f, false, false);
-                    live++;
-                }
-
-                if (m_memory != null)
-                {
-                    var remembered = 0;
-                    var own = 0;
-                    foreach (var spot in m_memory.Sorted())
-                    {
-                        var targeted = spot == target;
-                        if (spot.User)
-                        {
-                            if ((own >= MaxUserMarkers || m_memory.DistanceTo(spot) > UserMarkerRange) && !targeted)
-                            {
-                                continue;
-                            }
-                            Place(used++, spot.Position, $"{spot.Name.ToUpperInvariant()}  {m_memory.DistanceTo(spot):0.0}M",
-                                NvStyle.Text, targeted ? 1f : 0.85f, targeted, true);
-                            own++;
-                            continue;
-                        }
-                        if (!targeted && (remembered >= MaxMemoryMarkers || Time.time - spot.LastSeen < 1.5f ||
-                                          m_memory.DistanceTo(spot) > MemoryMarkerRange || NearLiveBox(spot)))
-                        {
-                            continue;   // seen right now (it has a live marker) or too far
-                        }
-                        Place(used++, spot.Position, $"{spot.Name.ToUpperInvariant()}  {ObjectMemory.Age(spot)} AGO",
-                            targeted ? accent : NvStyle.Muted, targeted ? 1f : 0.55f, targeted, false);
-                        remembered++;
-                    }
+                    Place(used++, spot.Position, $"{spot.Name.ToUpperInvariant()}  {m_memory.DistanceTo(spot):0.0}M",
+                        targeted ? NvStyle.Accent : NvStyle.Text, targeted ? 1f : 0.85f, targeted, true);
                 }
             }
             for (var i = used; i < m_markers.Count; i++)
@@ -697,9 +667,13 @@ namespace PassthroughCameraSamples.MultiObjectDetection
                 var bestAngle = float.MaxValue;
                 foreach (var spot in m_memory.Sorted())
                 {
+                    if (!spot.User)
+                    {
+                        continue;
+                    }
                     var to = spot.Position - m_head.position;
                     var distance = to.magnitude;
-                    if (distance < 0.15f || distance > (spot.User ? UserMarkerRange : MemoryMarkerRange))
+                    if (distance < 0.15f || distance > UserMarkerRange)
                     {
                         continue;
                     }
@@ -723,6 +697,32 @@ namespace PassthroughCameraSamples.MultiObjectDetection
                 }
             }
 
+            // A detected object close to the gaze takes the crosshair: a marker on it remembers what it is
+            var snapped = false;
+            var bestBox = SnapAngleDeg;
+            foreach (var box in m_ui.m_boxDrawn)
+            {
+                if (!box.Confirmed || string.IsNullOrEmpty(box.ClassName))
+                {
+                    continue;
+                }
+                var to = box.TargetPosition - m_head.position;
+                var angle = Vector3.Angle(m_head.forward, to);
+                if (angle < bestBox && to.magnitude < AimRange)
+                {
+                    bestBox = angle;
+                    m_aim = box.TargetPosition;
+                    m_aimClass = box.ClassName;
+                    snapped = true;
+                }
+            }
+            if (snapped)
+            {
+                m_aimValid = true;
+                m_aimAt = Time.time;
+                return;
+            }
+
             if (Time.time < m_nextAim || m_raycast == null)
             {
                 return;
@@ -732,7 +732,8 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             if (hit.HasValue && Vector3.Distance(hit.Value, m_head.position) < AimRange)
             {
                 // Smoothed a little: the depth map is noisy, the crosshair shouldn't jitter
-                m_aim = m_aimValid && Time.time - m_aimAt < 0.3f ? Vector3.Lerp(m_aim, hit.Value, 0.5f) : hit.Value;
+                m_aim = m_aimValid && m_aimClass.Length == 0 && Time.time - m_aimAt < 0.3f ? Vector3.Lerp(m_aim, hit.Value, 0.5f) : hit.Value;
+                m_aimClass = "";
                 m_aimValid = true;
                 m_aimAt = Time.time;
             }
@@ -760,6 +761,15 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             {
                 bar.color = color;
             }
+            // On a detected object: the ticks open wider around it and its name shows
+            var spread = m_aimClass.Length > 0 ? 44f : 26f;
+            for (var i = 0; i < 4; i++)
+            {
+                var side = i < 2 ? 1f : -1f;
+                m_crosshairBars[i].rectTransform.anchoredPosition = i % 2 == 1 ? new Vector2(0f, side * spread) : new Vector2(side * spread, 0f);
+            }
+            m_crosshairLabel.text = m_aimClass.Length > 0 ? "+ " + m_aimClass.ToUpperInvariant() : "";
+            m_crosshairLabel.color = color;
         }
 
         private void BuildCrosshair()
@@ -783,19 +793,11 @@ namespace PassthroughCameraSamples.MultiObjectDetection
                 bar.rectTransform.anchoredPosition = vertical ? new Vector2(0f, side * 26f) : new Vector2(side * 26f, 0f);
                 m_crosshairBars[i] = bar;
             }
+            m_crosshairLabel = NvStyle.Label("Label", m_crosshair, 18, NvStyle.Accent);
+            m_crosshairLabel.rectTransform.pivot = new Vector2(0f, 0.5f);
+            m_crosshairLabel.rectTransform.sizeDelta = new Vector2(300f, 26f);
+            m_crosshairLabel.rectTransform.anchoredPosition = new Vector2(60f, -40f);
             go.SetActive(false);
-        }
-
-        private bool NearLiveBox(ObjectMemory.Spot spot)
-        {
-            foreach (var box in m_ui.m_boxDrawn)
-            {
-                if (box.Confirmed && box.ClassName == spot.Name && Vector3.Distance(box.TargetPosition, spot.Position) < 0.6f)
-                {
-                    return true;
-                }
-            }
-            return false;
         }
 
         private void Place(int index, Vector3 position, string text, Color color, float alpha, bool targeted, bool own)

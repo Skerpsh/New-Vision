@@ -10,12 +10,13 @@ using UnityEngine.UI;
 namespace PassthroughCameraSamples.MultiObjectDetection
 {
     /// <summary>
-    /// Object memory: remembers where each kind of object was last seen (from the confirmed detections, a few places per
-    /// class) and leads you back to one chosen on the wrist panel (GENERAL > FIND): HUD brackets on the spot, a chevron at
-    /// the edge of the view while it's behind you, and when the detector sees it again: FOUND, the marker turns green and the
-    /// stick shows it (no beep). While searching, the marker and the chevron blink faster the closer you get ("hot-cold").
-    /// Memory survives restarts: places are stored relative to a Meta spatial anchor saved on the headset, and in
-    /// persistentDataPath/object_memory.json. On launch the saved anchors are localized again; the places of a room the
+    /// Object memory: the user's own markers (put in SPECTRE, on a spot or on a detected object) and leading you back to
+    /// one chosen on the wrist panel (VISION > FIND): HUD brackets on the spot, a chevron at the edge of the view while
+    /// it's behind you, and for a marker on a detected object, FOUND when the detector sees that kind of object there
+    /// again (the marker turns green, the stick shows it, no beep). While searching, the marker and the chevron blink
+    /// faster the closer you get ("hot-cold"). Nothing is remembered automatically.
+    /// Markers survive restarts: they are stored relative to a Meta spatial anchor saved on the headset, and in
+    /// persistentDataPath/object_memory.json. On launch the saved anchors are localized again; the markers of a room the
     /// headset can't find right now stay in the file until it can.
     /// </summary>
     public class ObjectMemory : MonoBehaviour
@@ -25,8 +26,11 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             public string Name;
             public float LastSeen;
             public float Score;
-            /// <summary>Placed or renamed by the user (scan vision markers): the detector never moves, merges or forgets it.</summary>
+            /// <summary>Placed by the user (SPECTRE markers). Nothing else is remembered any more; kept for old saves.</summary>
             public bool User;
+            /// <summary>The detector class of the object the marker was put on ("" for a plain spot): FIND reports
+            /// FOUND when the detector sees that class there again.</summary>
+            public string Class = "";
 
             /// <summary>The spatial anchor the place is stored relative to (null until one is ready).</summary>
             public OVRSpatialAnchor Anchor;
@@ -48,6 +52,7 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             public long seen;   // unix seconds
             public float score;
             public bool user;
+            public string cls;
         }
 
         [Serializable]
@@ -59,9 +64,6 @@ namespace PassthroughCameraSamples.MultiObjectDetection
         }
 
         private const float RecordInterval = 0.3f;
-        private const float MergeRadius = 0.6f;
-        private const int MaxPerClass = 3;
-        private const int MaxSpots = 80;
         private const float FoundViewAngle = 30f;
         private const float ArrowAngle = 22f;
         private const float FoundHoldSeconds = 3f;
@@ -79,7 +81,6 @@ namespace PassthroughCameraSamples.MultiObjectDetection
         private const string FileName = "object_memory.json";
         private const float SaveInterval = 10f;
         private const float LocalizeTimeout = 15f;
-        private const long KeepSeconds = 30L * 24 * 3600;
 
         private readonly List<Spot> m_spots = new();
         private readonly List<Spot> m_sorted = new();
@@ -170,9 +171,9 @@ namespace PassthroughCameraSamples.MultiObjectDetection
         }
 
         /// <summary>A marker of the user's own at a point in the room (scan vision > MARK). Kept until deleted.</summary>
-        public Spot AddUser(string name, Vector3 position)
+        public Spot AddUser(string name, Vector3 position, string objectClass = "")
         {
-            var spot = new Spot { Name = name, Anchor = m_home, LastSeen = Time.time, Score = 1f, User = true };
+            var spot = new Spot { Name = name, Anchor = m_home, LastSeen = Time.time, Score = 1f, User = true, Class = objectClass ?? "" };
             spot.Position = position;
             m_spots.Add(spot);
             m_dirty = true;
@@ -181,7 +182,7 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             return spot;
         }
 
-        /// <summary>A new name for a place; a remembered object becomes the user's own marker (the detector stops moving it).</summary>
+        /// <summary>A new name for a marker.</summary>
         public void Rename(Spot spot, string name)
         {
             if (spot == null || string.IsNullOrWhiteSpace(name))
@@ -251,84 +252,22 @@ namespace PassthroughCameraSamples.MultiObjectDetection
 
         // ------------------------------------------------------------------ memory
 
+        /// <summary>
+        /// Nothing is remembered automatically any more (the user asked for markers of their own only): this just counts
+        /// the confirmed detections in view and checks whether a searched marker's object is seen again.
+        /// </summary>
         private void Record()
         {
             var inView = 0;
             foreach (var box in m_ui.m_boxDrawn)
             {
-                if (!box.Confirmed || string.IsNullOrEmpty(box.ClassName))
+                if (box.Confirmed && !string.IsNullOrEmpty(box.ClassName))
                 {
-                    continue;
+                    inView++;
                 }
-                inView++;
-                var position = box.TargetPosition;
-                Spot same = null;
-                var count = 0;
-                Spot oldest = null;
-                foreach (var spot in m_spots)
-                {
-                    if (spot.User || spot.Name != box.ClassName)
-                    {
-                        continue;
-                    }
-                    count++;
-                    if (oldest == null || spot.LastSeen < oldest.LastSeen)
-                    {
-                        oldest = spot;
-                    }
-                    if (same == null && Vector3.Distance(spot.Position, position) < MergeRadius)
-                    {
-                        same = spot;
-                    }
-                }
-                if (same != null)
-                {
-                    same.Position = Vector3.Lerp(same.Position, position, 0.5f);
-                    same.LastSeen = Time.time;
-                    same.Score = Mathf.Max(same.Score * 0.9f, box.Score);
-                    m_dirty = true;
-                    continue;
-                }
-                if (count >= MaxPerClass && oldest != null)
-                {
-                    _ = m_spots.Remove(oldest);
-                }
-                var added = new Spot { Name = box.ClassName, Anchor = m_home, LastSeen = Time.time, Score = box.Score };
-                added.Position = position;
-                m_spots.Add(added);
-                m_dirty = true;
             }
             InView = inView;
-            while (AutoCount() > MaxSpots)
-            {
-                Spot oldest = null;
-                foreach (var spot in m_spots)
-                {
-                    if (!spot.User && spot != Target && (oldest == null || spot.LastSeen < oldest.LastSeen))
-                    {
-                        oldest = spot;
-                    }
-                }
-                if (oldest == null)
-                {
-                    break;
-                }
-                _ = m_spots.Remove(oldest);
-            }
             CheckFound();
-        }
-
-        private int AutoCount()
-        {
-            var count = 0;
-            foreach (var spot in m_spots)
-            {
-                if (!spot.User)
-                {
-                    count++;
-                }
-            }
-            return count;
         }
 
         /// <summary>Found when the detector sees the searched kind of object in front of you again (it may have been moved).</summary>
@@ -340,7 +279,9 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             }
             foreach (var box in m_ui.m_boxDrawn)
             {
-                if (!box.Confirmed || box.ClassName != Target.Name)
+                // A marker put on a detected object: that class seen again near the spot (it may have been moved a little)
+                if (!box.Confirmed || string.IsNullOrEmpty(Target.Class) || box.ClassName != Target.Class ||
+                    Vector3.Distance(box.TargetPosition, Target.Position) > 1.5f)
                 {
                     continue;
                 }
@@ -384,7 +325,8 @@ namespace PassthroughCameraSamples.MultiObjectDetection
                     {
                         continue;
                     }
-                    if (spot.user || now - spot.seen < KeepSeconds)
+                    // Places remembered automatically by older versions are dropped (their anchor too, if unused)
+                    if (spot.user)
                     {
                         m_pending.Add(spot);
                         _ = uuids.Add(uuid);
@@ -474,7 +416,8 @@ namespace PassthroughCameraSamples.MultiObjectDetection
                     Local = new Vector3(saved.x, saved.y, saved.z),
                     LastSeen = Time.time - (now - saved.seen),
                     Score = saved.score,
-                    User = saved.user
+                    User = saved.user,
+                    Class = saved.cls ?? ""
                 });
                 restored++;
             }
@@ -559,7 +502,8 @@ namespace PassthroughCameraSamples.MultiObjectDetection
                     z = spot.Local.z,
                     seen = now - (long)Mathf.Max(0f, Time.time - spot.LastSeen),
                     score = spot.Score,
-                    user = spot.User
+                    user = spot.User,
+                    cls = spot.Class
                 });
             }
             try
