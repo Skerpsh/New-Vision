@@ -30,5 +30,8 @@ namespace PassthroughCameraSamples.MultiObjectDetection
 
         /// <summary>Live Russian subtitles (sherpa-onnx, on the headset); set up by StickController.</summary>
         public SpeechRecognizer Speech;
+
+        /// <summary>Scan vision: grid on the room from the depth map, grey-blue passthrough, markers; set up by StickController.</summary>
+        public ScanVision Scan;
     }
 }

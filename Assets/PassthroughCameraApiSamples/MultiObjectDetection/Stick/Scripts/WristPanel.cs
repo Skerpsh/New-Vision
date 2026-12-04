@@ -12,7 +12,8 @@ namespace PassthroughCameraSamples.MultiObjectDetection
     /// The only control surface of New Vision (no controllers): turn the inside of the left wrist to your face and a
     /// cyberdeck panel appears above the forearm; poke its tiles with the right index fingertip.
     /// Four tabs, each split into titled sections, one job per tab:
-    /// 01 VISION: DETECTION (on/off, model, boxes) and OBJECTS (classes, FIND = lead me back to something seen, QR codes).
+    /// 01 VISION: DETECTION (on/off, model, boxes), OBJECTS (classes, FIND = lead me back to something seen, QR codes)
+    /// and SIGHT (SCAN vision: grid on the room, grey-blue passthrough, markers; GRID cell size; PING wave).
     /// 02 ASSIST: GEMINI "what is this?" (gaze / pinch, answer language), SUBTITLES and CAPRI the companion.
     /// 03 STICK: link state, LAPTOP (gestures, media keys), the STICK's own settings and SERVICE (relink, reboot, power).
     /// 04 SYS: read-only live numbers of the headset (they look different from buttons) and LOOK (theme, glitch FX).
@@ -1007,6 +1008,58 @@ namespace PassthroughCameraSamples.MultiObjectDetection
                     {
                         ObjectInfoLookup.QrEnabled = !ObjectInfoLookup.QrEnabled;
                         ShowMessage(ObjectInfoLookup.QrEnabled ? "CODE SCANNER ON" : "CODE SCANNER OFF");
+                    }
+                });
+
+            AddSection("SIGHT", () => m_nv.Scan == null ? "" : !m_nv.Scan.Enabled ? "NORMAL"
+                : m_nv.Scan.DepthReady ? "SCAN  //  DEPTH ONLINE" : "SCAN  //  WAITING FOR DEPTH");
+            AddRow(90f, 3,
+                new Spec
+                {
+                    Caption = "SCAN", Value = () => m_nv.Scan != null && m_nv.Scan.Enabled ? "ON" : "OFF",
+                    On = () => m_nv.Scan != null && m_nv.Scan.Enabled, Switch = true,
+                    Available = () => m_nv.Scan != null && m_nv.Scan.Supported,
+                    Hint = "GRID ON THE ROOM, COLD COLOURS, OBJECT MARKERS",
+                    Press = () =>
+                    {
+                        if (m_nv.Scan == null || !m_nv.Scan.Supported)
+                        {
+                            ShowMessage("NO DEPTH MAP ON THIS DEVICE");
+                            return;
+                        }
+                        var on = !m_nv.Scan.Enabled;
+                        m_nv.Scan.Enabled = on;
+                        ShowMessage(on ? "SCAN VISION ONLINE" : "SCAN VISION OFF");
+                    }
+                },
+                new Spec
+                {
+                    Caption = "GRID", Value = () => m_nv.Scan != null ? ScanVision.CellNames[m_nv.Scan.CellIndex] : "--",
+                    Available = () => m_nv.Scan != null && m_nv.Scan.Supported,
+                    Hint = "SIZE OF ONE GRID CELL",
+                    Press = () =>
+                    {
+                        if (m_nv.Scan == null)
+                        {
+                            return;
+                        }
+                        m_nv.Scan.CellIndex++;
+                        ShowMessage("GRID " + ScanVision.CellNames[m_nv.Scan.CellIndex]);
+                    }
+                },
+                new Spec
+                {
+                    Caption = "PING", Value = () => "WAVE",
+                    Available = () => m_nv.Scan != null && m_nv.Scan.Enabled,
+                    Hint = "SEND A NEW SCAN WAVE FROM YOUR HEAD",
+                    Press = () =>
+                    {
+                        if (m_nv.Scan == null || !m_nv.Scan.Enabled)
+                        {
+                            ShowMessage("TURN SCAN ON FIRST");
+                            return;
+                        }
+                        m_nv.Scan.Ping();
                     }
                 });
         }

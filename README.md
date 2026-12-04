@@ -65,6 +65,15 @@ brackets, the Tektur typeface and glitches when you move fast. It is the same vi
   view** points the way when it's behind you, and when the detector sees it again the marker turns green,
   `FOUND` pops up and **the stick beeps**.
 
+### ▦ Scan vision: the room as a machine sees it
+
+- **VISION › SIGHT › SCAN** lays a **cubic grid on every real surface** (walls, floor, furniture, people), built every
+  frame from the headset's depth map, and turns the passthrough **grey and cold blue**.
+- Switching it on sends a **wave from your head** that reveals the grid; **PING** sends another ring of light,
+  switching off pulls the grid back in. **GRID** sets the cell size (25 cm / 50 cm / 1 m).
+- Every detected object gets a **diamond marker with its distance**; things seen earlier get a dim one with how long
+  ago. The stick shows `SCAN ON` (no beep).
+
 ### ▭ Live subtitles: Russian speech as text, offline
 
 - **ASSIST › SUBS** turns on real-time Russian speech recognition **on the headset**
