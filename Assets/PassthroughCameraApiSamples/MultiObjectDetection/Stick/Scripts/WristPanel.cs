@@ -302,6 +302,8 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             }
             Refresh();
             Poke();
+            KeepCompositorLayer();
+            SyncLayerCamera();
         }
 
         /// <summary>Placement right before rendering, from the freshest hand pose (see HandTracker.PosesUpdated).</summary>
@@ -310,6 +312,7 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             if (m_canvas == null || !m_canvas.gameObject.activeSelf)
             {
                 m_placed = false;
+                SyncLayerCamera();
                 return;
             }
             var left = m_hands.Get(HandTracker.Left);
@@ -317,6 +320,7 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             {
                 Place(left);
             }
+            SyncLayerCamera();
         }
 
         /// <summary>
@@ -828,7 +832,141 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             m_scanBeam.rectTransform.sizeDelta = new Vector2(Width * 1.04f, 5f);
             m_scanBeam.enabled = false;
 
+            SetupCompositorLayer(go);
             go.SetActive(false);
+        }
+
+        // ------------------------------------------------------------------ compositor layer
+
+        /// <summary>Layer the panel's UI lives on: the eye cameras skip it, only the panel's own camera sees it.</summary>
+        private const int PanelLayer = 30;
+        /// <summary>Texture pixels per canvas unit (600 units = 12 cm -> 1320 px with the margin below).</summary>
+        private const float LayerPixelsPerUnit = 2f;
+        /// <summary>Room around the panel for the open animation (1.06 wide) and the glitch tears.</summary>
+        private const float LayerMargin = 1.1f;
+
+        private Camera m_layerCamera;
+        private RenderTexture m_layerTexture;
+        private OVROverlay m_overlay;
+
+        /// <summary>
+        /// Text at this size sits right at the limit of the display. Drawn into the eye buffers it is resampled twice
+        /// (lens distortion + reprojection) and turns to mush; as its own compositor layer the panel is sampled once,
+        /// straight from a texture with twice the needed resolution and supersampled by the compositor — the way the
+        /// Quest's own menus are drawn. The canvas stays where it is (poking and placing work as before), it is just
+        /// moved to a layer only a small camera in front of it renders, into the layer's texture.
+        /// </summary>
+        private void SetupCompositorLayer(GameObject canvasGo)
+        {
+            var mainCamera = OVRManager.FindMainCamera();
+            if (mainCamera == null)
+            {
+                Debug.LogWarning("[NewVision] panel: no main camera, the panel stays in the eye buffer");
+                return;
+            }
+            var size = Mathf.RoundToInt(Width * LayerMargin * LayerPixelsPerUnit);
+            m_layerTexture = new RenderTexture(size, size, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB)
+            {
+                name = "WristPanelLayer",
+                antiAliasing = 4,
+                useMipMap = false,
+                filterMode = FilterMode.Bilinear,
+            };
+            m_layerTexture.Create();
+
+            // Not under the canvas: a camera must not inherit the canvas' tiny scale. Placed in SyncLayerCamera.
+            var cameraGo = new GameObject("PanelLayerCamera");
+            cameraGo.transform.SetParent(transform, false);
+            m_layerCamera = cameraGo.AddComponent<Camera>();
+            m_layerCamera.orthographic = true;
+            m_layerCamera.orthographicSize = Height * LayerMargin * Scale * 0.5f;
+            m_layerCamera.aspect = 1f;
+            m_layerCamera.nearClipPlane = 0.01f;
+            m_layerCamera.farClipPlane = 0.1f;
+            m_layerCamera.clearFlags = CameraClearFlags.SolidColor;
+            m_layerCamera.backgroundColor = new Color(0f, 0f, 0f, 0f);
+            m_layerCamera.cullingMask = 1 << PanelLayer;
+            m_layerCamera.stereoTargetEye = StereoTargetEyeMask.None;
+            m_layerCamera.targetTexture = m_layerTexture;
+            m_layerCamera.allowHDR = false;
+            m_layerCamera.allowMSAA = true;
+            m_layerCamera.useOcclusionCulling = false;
+            m_layerCamera.depth = mainCamera.depth - 10f;   // before the eye cameras, so the layer gets this frame's picture
+
+            var overlayGo = new GameObject("PanelLayer");
+            overlayGo.transform.SetParent(m_canvas, false);
+            overlayGo.transform.localPosition = Vector3.zero;
+            overlayGo.transform.localRotation = Quaternion.identity;
+            overlayGo.transform.localScale = new Vector3(Width * LayerMargin, Height * LayerMargin, 1f);
+            m_overlay = overlayGo.AddComponent<OVROverlay>();
+            m_overlay.currentOverlayType = OVROverlay.OverlayType.Overlay;
+            m_overlay.currentOverlayShape = OVROverlay.OverlayShape.Quad;
+            m_overlay.textures = new Texture[] { m_layerTexture, m_layerTexture };
+            m_overlay.isDynamic = true;
+            // UI blending over a transparent clear leaves colour premultiplied by alpha
+            m_overlay.isAlphaPremultiplied = true;
+            m_overlay.useExpensiveSuperSample = true;
+            m_overlay.noDepthBufferTesting = true;
+
+            SetLayer(canvasGo.transform, PanelLayer);
+            mainCamera.cullingMask &= ~(1 << PanelLayer);
+            m_layerMainCamera = mainCamera;
+            m_layerCamera.enabled = false;
+            Debug.Log($"[NewVision] panel: compositor layer {size}x{size}");
+        }
+
+        private Camera m_layerMainCamera;
+        private float m_nextLayerCheck;
+        private int m_layerMisses;
+
+        /// <summary>The panel's camera sits 5 cm in front of the canvas, looking at it from its readable side (-forward).</summary>
+        private void SyncLayerCamera()
+        {
+            if (m_layerCamera == null)
+            {
+                return;
+            }
+            var visible = m_canvas.gameObject.activeInHierarchy;
+            if (m_layerCamera.enabled != visible)
+            {
+                m_layerCamera.enabled = visible;
+            }
+            if (visible)
+            {
+                m_layerCamera.transform.SetPositionAndRotation(m_canvas.position - m_canvas.forward * 0.05f, m_canvas.rotation);
+            }
+        }
+
+        private static void SetLayer(Transform t, int layer)
+        {
+            t.gameObject.layer = layer;
+            for (var i = 0; i < t.childCount; i++)
+            {
+                SetLayer(t.GetChild(i), layer);
+            }
+        }
+
+        /// <summary>
+        /// Elements built later (class list, find results) join the panel's layer; and if the compositor turns the layer
+        /// down, the panel goes back into the eye buffer so it never just disappears.
+        /// </summary>
+        private void KeepCompositorLayer()
+        {
+            if (m_overlay == null || Time.unscaledTime < m_nextLayerCheck)
+            {
+                return;
+            }
+            m_nextLayerCheck = Time.unscaledTime + 0.5f;
+            SetLayer(m_canvas, PanelLayer);
+            m_layerMisses = m_alpha >= 1f && !m_overlay.isOverlayVisible ? m_layerMisses + 1 : 0;
+            if (m_layerMisses >= 4 && m_layerMainCamera != null)
+            {
+                Debug.LogWarning("[NewVision] panel: compositor layer not shown, back to the eye buffer");
+                m_layerMainCamera.cullingMask |= 1 << PanelLayer;
+                Destroy(m_overlay.gameObject);
+                Destroy(m_layerCamera.gameObject);
+                m_overlay = null;
+            }
         }
 
         private static float TabWidth => (Width - Margin * 2f - TabGap * (s_tabs.Length - 1)) / s_tabs.Length;

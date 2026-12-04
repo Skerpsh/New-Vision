@@ -8,28 +8,30 @@ namespace PassthroughCameraSamples.MultiObjectDetection
     /// <summary>
     /// Sharper picture for the UI: the eye buffers are rendered a bit above the display resolution (thin lines and text
     /// stop stair-stepping), the compositor sharpens / supersamples them, and 4x MSAA comes from the quality settings.
-    /// The scene itself is nearly empty (passthrough + a few panels), so the GPU can afford it — but if frames start
-    /// dropping anyway, the resolution steps back down towards 1.0 so 72 FPS always wins.
+    /// The scene itself is nearly empty (passthrough + a few panels), so the GPU can afford it. Detection already drops
+    /// ~5 % of frames at any resolution (it adapts its own budget), so only a far worse drop rate, twice in a row,
+    /// steps the resolution down.
     /// </summary>
     public class RenderQuality : MonoBehaviour
     {
-        private const float StartScale = 1.25f;
+        private const float StartScale = 1.4f;
         private const float StepDown = 0.1f;
-        private const float MinScale = 1f;
+        private const float MinScale = 1.2f;
         private const float WarmupSeconds = 8f;
         private const float WindowSeconds = 10f;
-        private const float MaxDropShare = 0.04f;
+        private const float MaxDropShare = 0.2f;
 
         private float m_windowStart;
         private int m_frames;
         private int m_dropped;
+        private int m_badWindows;
 
         private void Start()
         {
             if (OVRManager.instance != null)
             {
                 OVRManager.instance.enableDynamicResolution = false;
-                OVRManager.instance.sharpenType = OVRPlugin.LayerSharpenType.Automatic;
+                OVRManager.instance.sharpenType = OVRPlugin.LayerSharpenType.Quality;
             }
             UnityEngine.XR.XRSettings.eyeTextureResolutionScale = StartScale;
             m_windowStart = Time.unscaledTime + WarmupSeconds;
@@ -57,8 +59,10 @@ namespace PassthroughCameraSamples.MultiObjectDetection
 
             var share = m_dropped / (float)Mathf.Max(1, m_frames);
             var scale = UnityEngine.XR.XRSettings.eyeTextureResolutionScale;
-            if (share > MaxDropShare && scale > MinScale + 0.01f)
+            m_badWindows = share > MaxDropShare ? m_badWindows + 1 : 0;
+            if (m_badWindows >= 2 && scale > MinScale + 0.01f)
             {
+                m_badWindows = 0;
                 scale = Mathf.Max(MinScale, scale - StepDown);
                 UnityEngine.XR.XRSettings.eyeTextureResolutionScale = scale;
                 Debug.Log($"[NewVision] render: dropped {m_dropped}/{m_frames} frames, eye scale down to {scale:F2}");

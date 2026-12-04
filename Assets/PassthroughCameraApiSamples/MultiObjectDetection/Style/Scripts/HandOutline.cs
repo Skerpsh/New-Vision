@@ -12,9 +12,10 @@ namespace PassthroughCameraSamples.MultiObjectDetection
     /// accent colour, like the Quest's own hands. OVRMeshRenderer puts its original material back every frame, so the
     /// shader of that material itself is swapped (the hand meshes appear a moment after tracking starts: checked twice a second).
     /// Per hand it also
-    /// - dissolves the mesh softly towards the forearm instead of a hard cut at the end of the mesh (wrist fed to the shader),
-    /// - fades the hand in and out with tracking confidence instead of popping it on and off,
-    /// - smooths the finger joints with a One-Euro filter: held still the millimetre jitter is gone, moving it adds next to no lag.
+    /// - dissolves the mesh in a long gradient towards the forearm, ending exactly where the mesh ends (measured once from
+    ///   the skinned mesh), so there is no hard cut at the wrist,
+    /// - fades the hand in and out with tracking confidence instead of popping it on and off.
+    /// Finger joints are left raw: any smoothing adds lag, and a lagging outline over the real hand looks like bad tracking.
     /// </summary>
     public class HandOutline : MonoBehaviour
     {
@@ -22,6 +23,8 @@ namespace PassthroughCameraSamples.MultiObjectDetection
         private static readonly int s_wristPos = Shader.PropertyToID("_WristPos");
         private static readonly int s_armDir = Shader.PropertyToID("_ArmDir");
         private static readonly int s_fade = Shader.PropertyToID("_Fade");
+        private static readonly int s_fadeStart = Shader.PropertyToID("_FadeStart");
+        private static readonly int s_fadeEnd = Shader.PropertyToID("_FadeEnd");
 
         // OVRMeshRenderer hides the hand outright on low confidence; we fade it ourselves instead
         private static readonly FieldInfo s_confidenceBehavior =
@@ -31,10 +34,10 @@ namespace PassthroughCameraSamples.MultiObjectDetection
         private const float FadeOutPerSecond = 9f;
         private const float LowConfidenceAlpha = 0.3f;
 
-        // One-Euro on the finger joint rotations: cutoff = MinCutoff + Beta * angular speed (rad/s), in Hz
-        private const float MinCutoff = 3f;
-        private const float Beta = 1.5f;
-        private const float SpeedCutoff = 1f;
+        // The gradient: this long, ending a few mm before the end of the mesh, starting no further in than the palm heel
+        private const float GradientLength = 0.07f;
+        private const float EndInset = 0.004f;
+        private const float EarliestStart = -0.03f;
 
         private class Hand
         {
@@ -43,10 +46,12 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             public OVRSkeleton Skeleton;
             public MaterialPropertyBlock Block;
             public float Alpha;
-            public Quaternion[] Filtered;
-            public float[] Speed;
-            public bool Filtering;
+            public bool Measured;
+            public float FadeStart = -0.01f;
+            public float FadeEnd = 0.035f;
         }
+
+        private Mesh m_bakeMesh;
 
         private Shader m_shader;
         private readonly HashSet<Material> m_materials = new();
@@ -135,64 +140,13 @@ namespace PassthroughCameraSamples.MultiObjectDetection
                 }
                 if (!visible)
                 {
-                    hand.Filtering = false;   // a hand coming back starts from its fresh pose, not the old one
                     continue;
-                }
-                if (valid)
-                {
-                    SmoothFingers(hand, dt);
                 }
                 Apply(hand);
             }
         }
 
-        private static void SmoothFingers(Hand hand, float dt)
-        {
-            var skeleton = hand.Skeleton;
-            if (skeleton == null || !skeleton.IsInitialized || skeleton.Bones == null)
-            {
-                return;
-            }
-            var bones = skeleton.Bones;
-            if (hand.Filtered == null || hand.Filtered.Length != bones.Count)
-            {
-                hand.Filtered = new Quaternion[bones.Count];
-                hand.Speed = new float[bones.Count];
-                hand.Filtering = false;
-            }
-            for (var b = 0; b < bones.Count; b++)
-            {
-                var bone = bones[b];
-                var t = bone?.Transform;
-                // The wrist and palm stay raw: they carry the hand's place in the room and must match the real hand
-                if (t == null || bone.Id == OVRSkeleton.BoneId.XRHand_Wrist || bone.Id == OVRSkeleton.BoneId.XRHand_Palm)
-                {
-                    continue;
-                }
-                var raw = t.localRotation;
-                if (!hand.Filtering)
-                {
-                    hand.Filtered[b] = raw;
-                    hand.Speed[b] = 0f;
-                    continue;
-                }
-                var previous = hand.Filtered[b];
-                var speed = Quaternion.Angle(previous, raw) * Mathf.Deg2Rad / dt;
-                hand.Speed[b] = Mathf.Lerp(hand.Speed[b], speed, Smoothing(dt, SpeedCutoff));
-                var filtered = Quaternion.Slerp(previous, raw, Smoothing(dt, MinCutoff + Beta * hand.Speed[b]));
-                hand.Filtered[b] = filtered;
-                t.localRotation = filtered;
-            }
-            hand.Filtering = true;
-        }
-
-        private static float Smoothing(float dt, float cutoff)
-        {
-            var tau = 1f / (2f * Mathf.PI * cutoff);
-            return 1f / (1f + tau / dt);
-        }
-
-        private static void Apply(Hand hand)
+        private void Apply(Hand hand)
         {
             var wrist = Vector3.zero;
             var arm = Vector3.zero;
@@ -218,13 +172,50 @@ namespace PassthroughCameraSamples.MultiObjectDetection
                     arm = toFingers.sqrMagnitude > 1e-6f ? -toFingers.normalized : Vector3.zero;
                 }
             }
+            if (!hand.Measured && arm != Vector3.zero && hand.Mesh.IsDataHighConfidence)
+            {
+                Measure(hand, wrist, arm);
+            }
 
             hand.Skin.GetPropertyBlock(hand.Block);
             hand.Block.SetVector(s_wristPos, wrist);
             // No skeleton (old hand skeleton): zero direction = no forearm fade, just the confidence fade
             hand.Block.SetVector(s_armDir, arm);
             hand.Block.SetFloat(s_fade, hand.Alpha);
+            hand.Block.SetFloat(s_fadeStart, hand.FadeStart);
+            hand.Block.SetFloat(s_fadeEnd, hand.FadeEnd);
             hand.Skin.SetPropertyBlock(hand.Block);
+        }
+
+        /// <summary>
+        /// How far the hand mesh reaches past the wrist towards the elbow (its forearm stub differs between runtimes):
+        /// the gradient has to reach zero exactly there, or the end of the mesh still shows as an edge.
+        /// </summary>
+        private void Measure(Hand hand, Vector3 wrist, Vector3 arm)
+        {
+            m_bakeMesh ??= new Mesh();
+            hand.Skin.BakeMesh(m_bakeMesh, true);
+            var vertices = m_bakeMesh.vertices;
+            if (vertices.Length == 0)
+            {
+                return;
+            }
+            var t = hand.Skin.transform;
+            var position = t.position;
+            var rotation = t.rotation;
+            var far = float.MinValue;
+            var near = float.MaxValue;
+            foreach (var v in vertices)
+            {
+                var along = Vector3.Dot(position + rotation * v - wrist, arm);
+                far = Mathf.Max(far, along);
+                near = Mathf.Min(near, along);
+            }
+            hand.FadeEnd = Mathf.Max(0.005f, far - EndInset);
+            hand.FadeStart = Mathf.Max(EarliestStart, hand.FadeEnd - GradientLength);
+            hand.Measured = true;
+            Debug.Log($"[NewVision] hand outline {hand.Mesh.name}: mesh reaches {far * 100f:F1} cm towards the elbow, " +
+                      $"{-near * 100f:F1} cm to the fingertips; fade {hand.FadeStart * 100f:F1}..{hand.FadeEnd * 100f:F1} cm");
         }
 
         private void Recolor()
