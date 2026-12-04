@@ -13,7 +13,7 @@ namespace PassthroughCameraSamples.MultiObjectDetection
     /// cyberdeck panel appears above the forearm; poke its tiles with the right index fingertip.
     /// Four tabs, each split into titled sections, one job per tab:
     /// 01 VISION: DETECTION (on/off, model, boxes), OBJECTS (classes, FIND = lead me back to something seen, QR codes)
-    /// and SIGHT (SCAN vision: grid on the room, grey-blue passthrough, markers; GRID cell size; PING wave).
+    /// and SIGHT (SPECTRE scan vision: grid on the room, grey-blue passthrough; MORE opens its page: layers, PING, markers with the virtual keyboard).
     /// 02 ASSIST: GEMINI "what is this?" (gaze / pinch, answer language), SUBTITLES and CAPRI the companion.
     /// 03 STICK: link state, LAPTOP (gestures, media keys), the STICK's own settings and SERVICE (relink, reboot, power).
     /// 04 SYS: read-only live numbers of the headset (they look different from buttons) and LOOK (theme, glitch FX).
@@ -59,7 +59,7 @@ namespace PassthroughCameraSamples.MultiObjectDetection
         private static readonly string[] s_volumeNames = { "OFF", "LOW", "MED", "HIGH" };
         private static readonly string[] s_screens = { "home", "debug", "off" };
 
-        private enum Page { Vision, Assist, Stick, Sys, Classes, Find }
+        private enum Page { Vision, Assist, Stick, Sys, Classes, Find, Sight, Marks }
         // Tile = button with a caption and a big value, Stat = read-only number, Row = list line, Small = bar button
         private enum Style { Tile, Stat, Row, Small, Tab }
 
@@ -155,6 +155,12 @@ namespace PassthroughCameraSamples.MultiObjectDetection
         private readonly Button[] m_findButtons = new Button[ClassRows * 2];
         private int m_findPage;
         private IReadOnlyList<ObjectMemory.Spot> m_findList = Array.Empty<ObjectMemory.Spot>();
+        // Markers page (SPECTRE): the user's own markers first, then remembered objects
+        private Text m_marksHeader;
+        private readonly Button[] m_markButtons = new Button[ClassRows * 2];
+        private int m_marksPage;
+        private readonly List<ObjectMemory.Spot> m_marksList = new();
+        private float m_nextMarksSort;
         private float m_nextFindSort;
         // SYS page
         private float m_fps = 72f;
@@ -234,7 +240,7 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             var left = m_hands.Get(HandTracker.Left);
             bool want;
             var closeDelay = CloseDelay;
-            if (left.Valid && !BrowserPanel.IsOpen)
+            if (left.Valid && !BrowserPanel.IsOpen && !NvKeyboard.IsOpen)
             {
                 m_lastTracked = Time.time;
                 var toHead = (m_head.position - left.Palm).normalized;
@@ -251,7 +257,7 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             else
             {
                 var grace = m_lastFacing < TurningAwayFacing ? 0f : LostGraceSeconds;
-                want = m_shown && !BrowserPanel.IsOpen && Time.time - m_lastTracked < grace;
+                want = m_shown && !BrowserPanel.IsOpen && !NvKeyboard.IsOpen && Time.time - m_lastTracked < grace;
                 closeDelay = 0f;   // the grace above already was the wait
             }
             // Debounce: the wish has to hold a moment, so a wrist right at the angle limit doesn't make it flicker
@@ -529,6 +535,21 @@ namespace PassthroughCameraSamples.MultiObjectDetection
                 m_findHeader.color = NvStyle.Accent;
             }
 
+            m_marksHeader.gameObject.SetActive(m_page == Page.Marks);
+            if (m_page == Page.Marks && m_nv.Memory != null)
+            {
+                if (Time.time >= m_nextMarksSort)
+                {
+                    m_nextMarksSort = Time.time + 0.5f;
+                    SortMarks();
+                }
+                var target = m_nv.Scan?.Target;
+                m_marksHeader.text = NvStyle.Decode(target != null
+                    ? $"{ScanVision.ModeName} > MARKERS  {target.Name.ToUpperInvariant()}  //  {m_nv.Memory.DistanceTo(target):0.0}M"
+                    : $"{ScanVision.ModeName} > MARKERS  {m_marksList.Count}  //  PAGE {m_marksPage + 1}/{MarksPages}", decode);
+                m_marksHeader.color = NvStyle.Accent;
+            }
+
             // Status bar: a fresh message first, then help for the tile under the finger, then the page's own line
             var showMessage = Time.time - m_messageTime < MessageSeconds;
             var hint = m_hovered?.Hint;
@@ -553,6 +574,8 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             Page.Sys => $"UP {Time.realtimeSinceStartup / 60f:0}M  //  MODEL {m_nv.ModelNames[m_nv.GetModel()]}  //  {SystemInfo.systemMemorySize / 1024}GB",
             Page.Classes => "TAP A CLASS TO SWITCH IT",
             Page.Find => m_nv.Memory != null && m_nv.Memory.Target != null ? "TAP AGAIN OR STOP TO END" : "TAP AN OBJECT TO FIND IT",
+            Page.Sight => m_nv.Scan != null && m_nv.Scan.Enabled ? "LOOK AT A SPOT, RAISE THE WRIST, MARK" : ScanVision.ModeName + " IS OFF",
+            Page.Marks => "TAP A MARKER, THEN RENAME OR DELETE",
             _ => ""
         };
 
@@ -816,6 +839,8 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             BuildSys();
             BuildClasses();
             BuildFind();
+            BuildSight();
+            BuildMarks();
             BuildStatusBar();
 
             m_cursor = NvStyle.Solid("Cursor", m_canvas, NvStyle.Accent);
@@ -1149,31 +1174,93 @@ namespace PassthroughCameraSamples.MultiObjectDetection
                     }
                 });
 
-            AddSection("SIGHT", () => m_nv.Scan == null ? "" : !m_nv.Scan.Enabled ? "NORMAL"
-                : m_nv.Scan.DepthReady ? "SCAN  //  DEPTH ONLINE" : "SCAN  //  WAITING FOR DEPTH");
+            AddSection("SIGHT", SightSummary);
             AddRow(90f, 3,
-                new Spec
-                {
-                    Caption = "SCAN", Value = () => m_nv.Scan != null && m_nv.Scan.Enabled ? "ON" : "OFF",
-                    On = () => m_nv.Scan != null && m_nv.Scan.Enabled, Switch = true,
-                    Available = () => m_nv.Scan != null && m_nv.Scan.Supported,
-                    Hint = "GRID ON THE ROOM, COLD COLOURS, OBJECT MARKERS",
-                    Press = () =>
-                    {
-                        if (m_nv.Scan == null || !m_nv.Scan.Supported)
-                        {
-                            ShowMessage("NO DEPTH MAP ON THIS DEVICE");
-                            return;
-                        }
-                        var on = !m_nv.Scan.Enabled;
-                        m_nv.Scan.Enabled = on;
-                        ShowMessage(on ? "SCAN VISION ONLINE" : "SCAN VISION OFF");
-                    }
-                },
+                SpectreSpec(),
                 new Spec
                 {
                     Caption = "GRID", Value = () => m_nv.Scan != null ? ScanVision.CellNames[m_nv.Scan.CellIndex] : "--",
                     Available = () => m_nv.Scan != null && m_nv.Scan.Supported,
+                    Hint = "SIZE OF ONE GRID CELL",
+                    Press = () =>
+                    {
+                        if (m_nv.Scan == null)
+                        {
+                            return;
+                        }
+                        m_nv.Scan.CellIndex++;
+                        ShowMessage("GRID " + ScanVision.CellNames[m_nv.Scan.CellIndex]);
+                    }
+                },
+                new Spec
+                {
+                    Caption = "MORE", Opens = true,
+                    Value = () => m_nv.Memory != null ? $"{UserMarkerCount()} MARKS" : "--",
+                    Available = () => m_nv.Scan != null && m_nv.Scan.Supported,
+                    Hint = "LAYERS, PING AND YOUR MARKERS",
+                    Press = () => ShowPage(Page.Sight)
+                });
+        }
+
+        // ------------------------------------------------------------------ VISION > SPECTRE
+
+        private string SightSummary() => m_nv.Scan == null ? "" : !m_nv.Scan.Enabled ? "NORMAL"
+            : m_nv.Scan.DepthReady ? $"{ScanVision.ModeName}  //  DEPTH ONLINE" : $"{ScanVision.ModeName}  //  WAITING FOR DEPTH";
+
+        private Spec SpectreSpec() => new()
+        {
+            Caption = ScanVision.ModeName, Value = () => m_nv.Scan != null && m_nv.Scan.Enabled ? "ON" : "OFF",
+            On = () => m_nv.Scan != null && m_nv.Scan.Enabled, Switch = true,
+            Available = () => m_nv.Scan != null && m_nv.Scan.Supported,
+            Hint = "GRID ON THE ROOM, COLD COLOURS, MARKERS",
+            Press = () =>
+            {
+                if (m_nv.Scan == null || !m_nv.Scan.Supported)
+                {
+                    ShowMessage("NO DEPTH MAP ON THIS DEVICE");
+                    return;
+                }
+                var on = !m_nv.Scan.Enabled;
+                m_nv.Scan.Enabled = on;
+                ShowMessage(on ? ScanVision.ModeName + " ONLINE" : ScanVision.ModeName + " OFF");
+            }
+        };
+
+        private int UserMarkerCount()
+        {
+            var count = 0;
+            if (m_nv.Memory != null)
+            {
+                foreach (var spot in m_nv.Memory.Sorted())
+                {
+                    if (spot.User)
+                    {
+                        count++;
+                    }
+                }
+            }
+            return count;
+        }
+
+        private bool ScanOn(string action)
+        {
+            if (m_nv.Scan != null && m_nv.Scan.Enabled)
+            {
+                return true;
+            }
+            ShowMessage($"TURN {ScanVision.ModeName} ON TO {action}");
+            return false;
+        }
+
+        private void BuildSight()
+        {
+            BeginPage(Page.Sight);
+            AddSection(ScanVision.ModeName, SightSummary);
+            AddRow(90f, 3,
+                SpectreSpec(),
+                new Spec
+                {
+                    Caption = "GRID", Value = () => m_nv.Scan != null ? ScanVision.CellNames[m_nv.Scan.CellIndex] : "--",
                     Hint = "SIZE OF ONE GRID CELL",
                     Press = () =>
                     {
@@ -1192,14 +1279,234 @@ namespace PassthroughCameraSamples.MultiObjectDetection
                     Hint = "SEND A NEW SCAN WAVE FROM YOUR HEAD",
                     Press = () =>
                     {
-                        if (m_nv.Scan == null || !m_nv.Scan.Enabled)
+                        if (ScanOn("PING"))
                         {
-                            ShowMessage("TURN SCAN ON FIRST");
-                            return;
+                            m_nv.Scan.Ping();
                         }
-                        m_nv.Scan.Ping();
                     }
                 });
+
+            AddSection("LAYERS", () => m_nv.Scan == null ? "" :
+                $"WALLS {(m_nv.Scan.SurfaceGrid ? "ON" : "OFF")}  //  AIR {(m_nv.Scan.AirGrid ? "ON" : "OFF")}");
+            AddRow(90f, 3,
+                new Spec
+                {
+                    Caption = "WALLS", Value = () => m_nv.Scan != null && m_nv.Scan.SurfaceGrid ? "ON" : "OFF",
+                    On = () => m_nv.Scan != null && m_nv.Scan.SurfaceGrid, Switch = true,
+                    Hint = "OUTLINE OF WALLS AND THINGS",
+                    Press = () =>
+                    {
+                        if (m_nv.Scan == null)
+                        {
+                            return;
+                        }
+                        m_nv.Scan.SurfaceGrid = !m_nv.Scan.SurfaceGrid;
+                        ShowMessage(m_nv.Scan.SurfaceGrid ? "WALL OUTLINE ON" : "WALL OUTLINE OFF");
+                    }
+                },
+                new Spec
+                {
+                    Caption = "AIR", Value = () => m_nv.Scan != null && m_nv.Scan.AirGrid ? "ON" : "OFF",
+                    On = () => m_nv.Scan != null && m_nv.Scan.AirGrid, Switch = true,
+                    Hint = "THE GRID IN THE OPEN SPACE",
+                    Press = () =>
+                    {
+                        if (m_nv.Scan == null)
+                        {
+                            return;
+                        }
+                        m_nv.Scan.AirGrid = !m_nv.Scan.AirGrid;
+                        ShowMessage(m_nv.Scan.AirGrid ? "AIR GRID ON" : "AIR GRID OFF");
+                    }
+                },
+                new Spec
+                {
+                    Caption = "BACK", Value = () => "VISION",
+                    Hint = "BACK TO VISION",
+                    Press = () => ShowPage(Page.Vision)
+                });
+
+            AddSection("MARKERS", () =>
+            {
+                var target = m_nv.Scan?.Target;
+                return target != null ? $"> {target.Name.ToUpperInvariant()}  {m_nv.Memory.DistanceTo(target):0.0}M"
+                    : $"{UserMarkerCount()} OWN  //  LOOK AT ONE TO PICK IT";
+            });
+            AddRow(90f, 4,
+                new Spec
+                {
+                    Caption = "MARK", Value = () => "NEW",
+                    Available = () => m_nv.Scan != null && m_nv.Scan.Enabled,
+                    Hint = "PUT A MARKER WHERE THE CROSSHAIR IS",
+                    Press = NewMarker
+                },
+                new Spec
+                {
+                    Caption = "NAME", Value = () => "EDIT",
+                    Available = () => m_nv.Scan?.Target != null,
+                    Hint = "RENAME THE PICKED MARKER",
+                    Press = RenameMarker
+                },
+                new Spec
+                {
+                    Caption = "DELETE", Value = () => m_confirm == "delmark" ? "SURE?" : "DEL", Danger = true,
+                    Available = () => m_nv.Scan?.Target != null,
+                    Hint = "DELETE THE PICKED MARKER  //  PRESS TWICE",
+                    Press = DeleteMarker
+                },
+                new Spec
+                {
+                    Caption = "LIST", Opens = true, Value = () => (m_nv.Memory != null ? m_nv.Memory.Count : 0).ToString(),
+                    Hint = "ALL MARKERS, PICK ONE BY HAND",
+                    Press = () =>
+                    {
+                        m_marksPage = 0;
+                        m_nextMarksSort = 0f;
+                        ShowPage(Page.Marks);
+                    }
+                });
+        }
+
+        private void NewMarker()
+        {
+            if (m_nv.Memory == null || !ScanOn("MARK"))
+            {
+                return;
+            }
+            if (!m_nv.Scan.TryGetAim(out var point))
+            {
+                ShowMessage("LOOK AT A SURFACE FIRST");
+                return;
+            }
+            NvKeyboard.Open("NEW MARKER  //  NAME IT", "", name =>
+            {
+                var spot = m_nv.Memory.AddUser(name, point);
+                m_nv.Scan.Target = spot;
+                ShowMessage("MARKED " + name.ToUpperInvariant());
+            }, () => ShowMessage("MARK CANCELLED"));
+        }
+
+        private void RenameMarker()
+        {
+            var target = m_nv.Scan?.Target;
+            if (target == null || m_nv.Memory == null)
+            {
+                ShowMessage("LOOK AT A MARKER OR PICK ONE IN LIST");
+                return;
+            }
+            NvKeyboard.Open("RENAME  //  " + target.Name.ToUpperInvariant(), target.Name, name =>
+            {
+                m_nv.Memory.Rename(target, name);
+                m_nv.Scan.Target = target;
+                ShowMessage("RENAMED " + name.ToUpperInvariant());
+            });
+        }
+
+        private void DeleteMarker()
+        {
+            var target = m_nv.Scan?.Target;
+            if (target == null || m_nv.Memory == null)
+            {
+                ShowMessage("LOOK AT A MARKER OR PICK ONE IN LIST");
+                return;
+            }
+            Confirmed("delmark", () =>
+            {
+                m_nv.Memory.Remove(target);
+                m_nv.Scan.Target = null;
+                m_nextMarksSort = 0f;
+                ShowMessage("DELETED " + target.Name.ToUpperInvariant());
+            });
+        }
+
+        // ------------------------------------------------------------------ SPECTRE > MARKERS (list)
+
+        private int MarksPages => Mathf.Max(1, Mathf.CeilToInt(m_marksList.Count / (float)m_markButtons.Length));
+
+        private void SortMarks()
+        {
+            m_marksList.Clear();
+            if (m_nv.Memory != null)
+            {
+                foreach (var spot in m_nv.Memory.Sorted())
+                {
+                    if (spot.User)
+                    {
+                        m_marksList.Add(spot);
+                    }
+                }
+                foreach (var spot in m_nv.Memory.Sorted())
+                {
+                    if (!spot.User)
+                    {
+                        m_marksList.Add(spot);
+                    }
+                }
+            }
+            m_marksPage = Mathf.Min(m_marksPage, MarksPages - 1);
+        }
+
+        private void BuildMarks()
+        {
+            m_marksHeader = NvStyle.Label("MarksHeader", m_content, 20, NvStyle.Accent);
+            NvStyle.Place(m_marksHeader.rectTransform, Margin + 4f, ContentTop - 2f, Width - Margin * 2f, 30f);
+
+            const float top = ContentTop + 34f;
+            const float rowHeight = 44f;
+            const float rowGap = 6f;
+            var columnWidth = (Width - Margin * 2f - Gap) / 2f;
+            for (var i = 0; i < m_markButtons.Length; i++)
+            {
+                var slot = i;
+                var column = i / ClassRows;
+                var row = i % ClassRows;
+                m_markButtons[i] = AddButton(Page.Marks, Style.Row, Margin + column * (columnWidth + Gap), top + row * (rowHeight + rowGap),
+                    columnWidth, rowHeight, null, () => MarkText(slot), () => PickMark(slot), () => MarkSpot(slot) is { User: true },
+                    () => MarkSpot(slot) != null && MarkSpot(slot) == m_nv.Scan?.Target);
+            }
+
+            var barTop = top + ClassRows * (rowHeight + rowGap) + 4f;
+            var labels = new[] { "<", ">", "NAME", "DEL", "BACK" };
+            var hints = new[] { "PREVIOUS PAGE", "NEXT PAGE", "RENAME THE PICKED MARKER", "DELETE IT  //  PRESS TWICE", "BACK TO " + ScanVision.ModeName };
+            var actions = new Action[]
+            {
+                () => { m_marksPage = (m_marksPage + MarksPages - 1) % MarksPages; m_pageChangedAt = Time.time; },
+                () => { m_marksPage = (m_marksPage + 1) % MarksPages; m_pageChangedAt = Time.time; },
+                RenameMarker,
+                DeleteMarker,
+                () => ShowPage(Page.Sight)
+            };
+            var width = (Width - Margin * 2f - Gap * (labels.Length - 1)) / labels.Length;
+            for (var i = 0; i < labels.Length; i++)
+            {
+                var label = labels[i];
+                var index = i;
+                _ = AddButton(Page.Marks, Style.Small, Margin + i * (width + Gap), barTop, width, 46f, null,
+                    () => index == 3 && m_confirm == "delmark" ? "SURE?" : label, actions[i], danger: index == 3, hint: hints[i]);
+            }
+        }
+
+        private ObjectMemory.Spot MarkSpot(int slot)
+        {
+            var index = m_marksPage * m_markButtons.Length + slot;
+            return index < m_marksList.Count ? m_marksList[index] : null;
+        }
+
+        private string MarkText(int slot)
+        {
+            var spot = MarkSpot(slot);
+            return spot == null ? "" : $"{(spot.User ? "+ " : "")}{spot.Name.ToUpperInvariant()}  {m_nv.Memory.DistanceTo(spot):0.0}M";
+        }
+
+        private void PickMark(int slot)
+        {
+            var spot = MarkSpot(slot);
+            if (spot == null || m_nv.Scan == null)
+            {
+                return;
+            }
+            m_nv.Scan.Target = m_nv.Scan.Target == spot ? null : spot;
+            ShowMessage(m_nv.Scan.Target != null ? "PICKED " + spot.Name.ToUpperInvariant() : "UNPICKED");
         }
 
         private void OpenFind()

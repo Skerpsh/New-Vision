@@ -24,6 +24,7 @@ Shader "NewVision/ScanGrid"
         _PingGlow ("Ping ring strength", Float) = 0
         _Strength ("Overall strength", Float) = 1
         _DepthReady ("Depth map available", Float) = 0
+        _SurfaceLines ("Grid on surfaces (0 = only the tint)", Float) = 1
     }
 
     SubShader
@@ -78,6 +79,7 @@ Shader "NewVision/ScanGrid"
             float _PingGlow;
             float _Strength;
             float _DepthReady;
+            float _SurfaceLines;
 
             v2f vert(appdata v)
             {
@@ -162,7 +164,7 @@ Shader "NewVision/ScanGrid"
                 edge *= valid;
                 float fade = 1.0 - smoothstep(_FadeNear, _FadeFar, dist);
 
-                float gridAlpha = saturate(grid * _GridColor.a + node * 0.25) * fade * edge * inside;
+                float gridAlpha = saturate(grid * _GridColor.a + node * 0.25) * fade * edge * inside * _SurfaceLines;
 
                 // Ping ring: a band of light on the real surfaces, moving outward from where the scan started
                 float ringT = (r - _PingRadius) / max(_PingWidth, 1e-3);

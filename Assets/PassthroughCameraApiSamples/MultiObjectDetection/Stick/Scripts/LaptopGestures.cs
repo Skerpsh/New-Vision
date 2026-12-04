@@ -100,7 +100,7 @@ namespace PassthroughCameraSamples.MultiObjectDetection
         private void Update()
         {
             LookingAtLaptop = false;
-            if (m_head == null || !Enabled || BrowserPanel.IsOpen)
+            if (m_head == null || !Enabled || BrowserPanel.IsOpen || NvKeyboard.IsOpen)
             {
                 m_hint.gameObject.SetActive(false);
                 return;

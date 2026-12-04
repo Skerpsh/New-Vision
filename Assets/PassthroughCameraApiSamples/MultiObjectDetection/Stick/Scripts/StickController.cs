@@ -33,6 +33,7 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             var speech = root.AddComponent<SpeechRecognizer>();
             root.AddComponent<SubtitleView>().Init(speech, head);
             controls.Speech = speech;
+            root.AddComponent<NvKeyboard>().Init(hands, head);   // typing marker names (SPECTRE > MARKERS)
             root.AddComponent<WristPanel>().Init(stick, hands, gestures, controls, head);
             root.AddComponent<HandOutline>();   // the virtual hands as a faint outline in the theme colour
         }

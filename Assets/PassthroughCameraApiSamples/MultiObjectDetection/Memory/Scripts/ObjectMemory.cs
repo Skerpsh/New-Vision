@@ -25,6 +25,8 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             public string Name;
             public float LastSeen;
             public float Score;
+            /// <summary>Placed or renamed by the user (scan vision markers): the detector never moves, merges or forgets it.</summary>
+            public bool User;
 
             /// <summary>The spatial anchor the place is stored relative to (null until one is ready).</summary>
             public OVRSpatialAnchor Anchor;
@@ -45,6 +47,7 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             public float x, y, z;
             public long seen;   // unix seconds
             public float score;
+            public bool user;
         }
 
         [Serializable]
@@ -166,6 +169,49 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             EraseUnusedAnchors(waiting, true);
         }
 
+        /// <summary>A marker of the user's own at a point in the room (scan vision > MARK). Kept until deleted.</summary>
+        public Spot AddUser(string name, Vector3 position)
+        {
+            var spot = new Spot { Name = name, Anchor = m_home, LastSeen = Time.time, Score = 1f, User = true };
+            spot.Position = position;
+            m_spots.Add(spot);
+            m_dirty = true;
+            m_nextSave = 0f;
+            Debug.Log($"[NewVision] memory: user marker '{name}' at {position}");
+            return spot;
+        }
+
+        /// <summary>A new name for a place; a remembered object becomes the user's own marker (the detector stops moving it).</summary>
+        public void Rename(Spot spot, string name)
+        {
+            if (spot == null || string.IsNullOrWhiteSpace(name))
+            {
+                return;
+            }
+            Debug.Log($"[NewVision] memory: '{spot.Name}' renamed to '{name}'");
+            spot.Name = name;
+            spot.User = true;
+            m_dirty = true;
+            m_nextSave = 0f;
+        }
+
+        public void Remove(Spot spot)
+        {
+            if (spot == null || !m_spots.Remove(spot))
+            {
+                return;
+            }
+            if (Target == spot)
+            {
+                Target = null;
+            }
+            Debug.Log($"[NewVision] memory: '{spot.Name}' deleted");
+            m_dirty = true;
+            m_nextSave = 0f;
+        }
+
+        public bool Contains(Spot spot) => spot != null && m_spots.Contains(spot);
+
         public float DistanceTo(Spot spot) => m_head != null ? Vector3.Distance(m_head.position, spot.Position) : 0f;
 
         public static string Age(Spot spot)
@@ -221,7 +267,7 @@ namespace PassthroughCameraSamples.MultiObjectDetection
                 Spot oldest = null;
                 foreach (var spot in m_spots)
                 {
-                    if (spot.Name != box.ClassName)
+                    if (spot.User || spot.Name != box.ClassName)
                     {
                         continue;
                     }
@@ -253,19 +299,36 @@ namespace PassthroughCameraSamples.MultiObjectDetection
                 m_dirty = true;
             }
             InView = inView;
-            while (m_spots.Count > MaxSpots)
+            while (AutoCount() > MaxSpots)
             {
-                var oldest = m_spots[0];
+                Spot oldest = null;
                 foreach (var spot in m_spots)
                 {
-                    if (spot.LastSeen < oldest.LastSeen && spot != Target)
+                    if (!spot.User && spot != Target && (oldest == null || spot.LastSeen < oldest.LastSeen))
                     {
                         oldest = spot;
                     }
                 }
+                if (oldest == null)
+                {
+                    break;
+                }
                 _ = m_spots.Remove(oldest);
             }
             CheckFound();
+        }
+
+        private int AutoCount()
+        {
+            var count = 0;
+            foreach (var spot in m_spots)
+            {
+                if (!spot.User)
+                {
+                    count++;
+                }
+            }
+            return count;
         }
 
         /// <summary>Found when the detector sees the searched kind of object in front of you again (it may have been moved).</summary>
@@ -321,7 +384,7 @@ namespace PassthroughCameraSamples.MultiObjectDetection
                     {
                         continue;
                     }
-                    if (now - spot.seen < KeepSeconds)
+                    if (spot.user || now - spot.seen < KeepSeconds)
                     {
                         m_pending.Add(spot);
                         _ = uuids.Add(uuid);
@@ -410,7 +473,8 @@ namespace PassthroughCameraSamples.MultiObjectDetection
                     Anchor = anchor,
                     Local = new Vector3(saved.x, saved.y, saved.z),
                     LastSeen = Time.time - (now - saved.seen),
-                    Score = saved.score
+                    Score = saved.score,
+                    User = saved.user
                 });
                 restored++;
             }
@@ -494,7 +558,8 @@ namespace PassthroughCameraSamples.MultiObjectDetection
                     y = spot.Local.y,
                     z = spot.Local.z,
                     seen = now - (long)Mathf.Max(0f, Time.time - spot.LastSeen),
-                    score = spot.Score
+                    score = spot.Score,
+                    user = spot.User
                 });
             }
             try

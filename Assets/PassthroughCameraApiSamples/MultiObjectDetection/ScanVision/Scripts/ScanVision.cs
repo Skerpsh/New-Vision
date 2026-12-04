@@ -9,16 +9,26 @@ using UnityEngine.UI;
 namespace PassthroughCameraSamples.MultiObjectDetection
 {
     /// <summary>
-    /// Scan vision (wrist panel VISION > SIGHT > SCAN): the room seen like a machine sees it. A cubic grid lies on every
+    /// SPECTRE, the scan vision (wrist panel VISION > SIGHT > SPECTRE): the room seen like a machine sees it. A cubic grid lies on every
     /// real surface (from the headset's depth map, shader NewVision/ScanGrid), the passthrough turns grey and cold blue,
     /// and every object the detector sees gets a marker with its distance; things seen earlier (ObjectMemory) get a dim
     /// marker with how long ago. Turning it on sends a wave from the head that reveals the grid; PING sends another
-    /// ring of light; turning it off pulls the grid back in. The stick shows "SCAN ON" / "SCAN OFF" (no beep).
+    /// ring of light; turning it off pulls the grid back in. The stick shows "SPECTRE ON" / "SPECTRE OFF" (no beep).
+    /// The grid on surfaces (outline of walls and things) and the grid in the air switch on and off separately.
+    /// Markers (live detections, remembered objects and the user's own) are shown only in this mode. The marker you
+    /// look at is targeted (brighter, in brackets) so the panel can rename or delete it; MARK puts a new one where the
+    /// small crosshair is (the depth-map point you look at). Both freeze while the wrist panel or the keyboard is up,
+    /// since raising the wrist moves the gaze.
     /// </summary>
     public class ScanVision : MonoBehaviour
     {
         private const string EnabledKey = "NewVision.ScanVision";
         private const string CellKey = "NewVision.ScanCell";
+        private const string SurfaceKey = "NewVision.ScanSurface";
+        private const string AirKey = "NewVision.ScanAir";
+
+        /// <summary>The mode's name everywhere it is shown.</summary>
+        public const string ModeName = "SPECTRE";
 
         private const float SphereRadius = 8f;          // the grid sphere around the head (inside the camera's far plane)
         private const float RevealSpeed = 4.5f;         // m/s, the wave that reveals the grid
@@ -38,6 +48,12 @@ namespace PassthroughCameraSamples.MultiObjectDetection
         private const float MemoryMarkerRange = 8f;
         private const float MarkerUnits = 100f;
         private const float MarkerAngleDeg = 2.2f;
+        private const int MaxUserMarkers = 16;
+        private const float UserMarkerRange = 20f;
+        private const float TargetAngleDeg = 5f;      // a marker within this angle of the gaze is targeted
+        private const float TargetHoldSeconds = 1.5f; // ...and stays targeted this long after the gaze leaves it
+        private const float AimInterval = 1f / 15f;   // depth raycasts for the crosshair, per second
+        private const float AimRange = 8f;
 
         public static readonly float[] CellSizes = { 0.25f, 0.5f, 1f };
         public static readonly string[] CellNames = { "25CM", "50CM", "1M" };
@@ -50,6 +66,8 @@ namespace PassthroughCameraSamples.MultiObjectDetection
         private static readonly int s_pingId = Shader.PropertyToID("_PingRadius");
         private static readonly int s_pingGlowId = Shader.PropertyToID("_PingGlow");
         private static readonly int s_depthReadyId = Shader.PropertyToID("_DepthReady");
+        private static readonly int s_surfaceId = Shader.PropertyToID("_SurfaceLines");
+        private static readonly int s_strengthId = Shader.PropertyToID("_Strength");
         private static readonly int s_depthTextureId = Shader.PropertyToID("_EnvironmentDepthTexture");
         private static readonly int s_depthTexelId = Shader.PropertyToID("_NvDepthTexel");
         private static readonly int s_fadeNearId = Shader.PropertyToID("_FadeNear");
@@ -77,6 +95,7 @@ namespace PassthroughCameraSamples.MultiObjectDetection
         private Material m_latticeMaterial;
         private Mesh m_latticeMesh;
         private float m_latticeCell;
+        private float m_airFade = 1f;
         private OVRPassthroughLayer[] m_passthrough;
 
         private bool m_enabled;
@@ -89,6 +108,18 @@ namespace PassthroughCameraSamples.MultiObjectDetection
 
         private readonly List<Marker> m_markers = new();
         private Transform m_markerRoot;
+
+        private bool m_surface = true;
+        private bool m_air = true;
+        private EnvironmentRayCastSampleManager m_raycast;
+        private float m_nextAim;
+        private Vector3 m_aim;
+        private bool m_aimValid;
+        private float m_aimAt = -10f;
+        private RectTransform m_crosshair;
+        private Image[] m_crosshairBars;
+        private ObjectMemory.Spot m_target;
+        private float m_targetSeenAt = -10f;
 
         /// <summary>The depth map isn't supported here (Quest 2 and older, or the Depth API is off).</summary>
         public bool Supported => EnvironmentDepthManager.IsSupported;
@@ -115,10 +146,62 @@ namespace PassthroughCameraSamples.MultiObjectDetection
                 Debug.Log($"[NewVision] scan vision {(value ? "on" : "off")}");
                 if (m_stick != null && m_stick.Connected)
                 {
-                    _ = m_stick.Send(value ? "LOG SCAN ON" : "LOG SCAN OFF");
+                    _ = m_stick.Send(value ? $"LOG {ModeName} ON" : $"LOG {ModeName} OFF");
                 }
             }
         }
+
+        /// <summary>The grid on real surfaces: the outline of walls and things (wrist panel > SIGHT > WALLS), saved.</summary>
+        public bool SurfaceGrid
+        {
+            get => m_surface;
+            set
+            {
+                m_surface = value;
+                PlayerPrefs.SetInt(SurfaceKey, value ? 1 : 0);
+                PlayerPrefs.Save();
+            }
+        }
+
+        /// <summary>The grid in the air (wrist panel > SIGHT > AIR), saved.</summary>
+        public bool AirGrid
+        {
+            get => m_air;
+            set
+            {
+                m_air = value;
+                PlayerPrefs.SetInt(AirKey, value ? 1 : 0);
+                PlayerPrefs.Save();
+            }
+        }
+
+        /// <summary>The marker looked at (or picked from the list): rename / delete act on it. Null if none.</summary>
+        public ObjectMemory.Spot Target
+        {
+            get
+            {
+                if (m_target != null && (m_memory == null || !m_memory.Contains(m_target)))
+                {
+                    m_target = null;
+                }
+                return m_target;
+            }
+            set
+            {
+                m_target = value;
+                m_targetSeenAt = Time.time + 30f;   // picked by hand: held a while even without looking at it
+            }
+        }
+
+        /// <summary>Where MARK puts a new marker: the depth-map point under the crosshair, if there is one.</summary>
+        public bool TryGetAim(out Vector3 point)
+        {
+            point = m_aim;
+            return m_aimValid && Time.time - m_aimAt < 3f;
+        }
+
+        /// <summary>Frozen while the wrist panel or the keyboard is up: raising the wrist moves the gaze.</summary>
+        private static bool Frozen => WristPanel.IsVisible || NvKeyboard.IsOpen;
 
         /// <summary>Grid cell size (wrist panel > GRID), saved.</summary>
         public int CellIndex
@@ -145,6 +228,9 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             m_stick = stick;
             NvStyle.EnsureTheme();
             m_cellIndex = Mathf.Clamp(PlayerPrefs.GetInt(CellKey, m_cellIndex), 0, CellSizes.Length - 1);
+            m_surface = PlayerPrefs.GetInt(SurfaceKey, 1) == 1;
+            m_air = PlayerPrefs.GetInt(AirKey, 1) == 1;
+            m_raycast = FindAnyObjectByType<EnvironmentRayCastSampleManager>();
 
             var shader = Resources.Load<Shader>("NewVision/ScanGrid");
             if (shader == null)
@@ -192,6 +278,7 @@ namespace PassthroughCameraSamples.MultiObjectDetection
 
             m_markerRoot = new GameObject("ScanMarkers").transform;
             m_markerRoot.SetParent(transform, false);
+            BuildCrosshair();
 
             Camera.onPreRender += OnCameraPreRender;
 
@@ -396,10 +483,12 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             SetPassthroughGrey(m_grey);
 
             var visible = m_reveal > 0f;
+            // The sphere also carries the cold tint, so with the surface grid off it stays and only drops its lines
             if (m_sphere.gameObject.activeSelf != visible)
             {
                 m_sphere.gameObject.SetActive(visible);
             }
+            m_material.SetFloat(s_surfaceId, Mathf.MoveTowards(m_material.GetFloat(s_surfaceId), m_surface ? 1f : 0f, dt * 4f));
             if (visible)
             {
                 m_sphere.position = m_head.position;
@@ -412,12 +501,15 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             }
             if (m_lattice != null)
             {
-                if (m_lattice.gameObject.activeSelf != visible)
+                m_airFade = Mathf.MoveTowards(m_airFade, m_air ? 1f : 0f, dt * 4f);
+                var airVisible = visible && m_airFade > 0f;
+                if (m_lattice.gameObject.activeSelf != airVisible)
                 {
-                    m_lattice.gameObject.SetActive(visible);
+                    m_lattice.gameObject.SetActive(airVisible);
                 }
-                if (visible)
+                if (airVisible)
                 {
+                    m_latticeMaterial.SetFloat(s_strengthId, m_airFade);
                     PlaceLattice();
                     m_latticeMaterial.SetVector(s_originId, m_origin);
                     m_latticeMaterial.SetFloat(s_revealId, m_reveal);
@@ -427,7 +519,13 @@ namespace PassthroughCameraSamples.MultiObjectDetection
                 }
             }
 
-            UpdateMarkers(m_enabled && m_reveal > 1f);
+            var show = m_enabled && m_reveal > 1f;
+            if (show && !Frozen)
+            {
+                Aim();
+            }
+            UpdateMarkers(show);
+            UpdateCrosshair(show);
         }
 
         /// <summary>
@@ -527,6 +625,7 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             if (show)
             {
                 var accent = NvStyle.Accent;
+                var target = Target;
                 var live = 0;
                 foreach (var box in m_ui.m_boxDrawn)
                 {
@@ -538,27 +637,42 @@ namespace PassthroughCameraSamples.MultiObjectDetection
                     {
                         continue;
                     }
+                    // The targeted remembered spot of this very object is drawn instead (in brackets)
+                    if (target != null && !target.User && target.Name == box.ClassName &&
+                        Vector3.Distance(target.Position, box.TargetPosition) < 0.6f)
+                    {
+                        continue;
+                    }
                     var distance = Vector3.Distance(m_head.position, box.TargetPosition);
-                    Place(used++, box.TargetPosition, $"{box.ClassName.ToUpperInvariant()}  {distance:0.0}M", accent, 1f);
+                    Place(used++, box.TargetPosition, $"{box.ClassName.ToUpperInvariant()}  {distance:0.0}M", accent, 1f, false, false);
                     live++;
                 }
 
                 if (m_memory != null)
                 {
                     var remembered = 0;
+                    var own = 0;
                     foreach (var spot in m_memory.Sorted())
                     {
-                        if (remembered >= MaxMemoryMarkers)
+                        var targeted = spot == target;
+                        if (spot.User)
                         {
-                            break;
+                            if ((own >= MaxUserMarkers || m_memory.DistanceTo(spot) > UserMarkerRange) && !targeted)
+                            {
+                                continue;
+                            }
+                            Place(used++, spot.Position, $"{spot.Name.ToUpperInvariant()}  {m_memory.DistanceTo(spot):0.0}M",
+                                NvStyle.Text, targeted ? 1f : 0.85f, targeted, true);
+                            own++;
+                            continue;
                         }
-                        if (Time.time - spot.LastSeen < 1.5f || m_memory.DistanceTo(spot) > MemoryMarkerRange ||
-                            NearLiveBox(spot))
+                        if (!targeted && (remembered >= MaxMemoryMarkers || Time.time - spot.LastSeen < 1.5f ||
+                                          m_memory.DistanceTo(spot) > MemoryMarkerRange || NearLiveBox(spot)))
                         {
                             continue;   // seen right now (it has a live marker) or too far
                         }
                         Place(used++, spot.Position, $"{spot.Name.ToUpperInvariant()}  {ObjectMemory.Age(spot)} AGO",
-                            NvStyle.Muted, 0.55f);
+                            targeted ? accent : NvStyle.Muted, targeted ? 1f : 0.55f, targeted, false);
                         remembered++;
                     }
                 }
@@ -570,6 +684,106 @@ namespace PassthroughCameraSamples.MultiObjectDetection
                     m_markers[i].Root.gameObject.SetActive(false);
                 }
             }
+        }
+
+        /// <summary>
+        /// The marker closest to the middle of the view is targeted; the crosshair follows the depth map where you look.
+        /// </summary>
+        private void Aim()
+        {
+            if (m_memory != null)
+            {
+                ObjectMemory.Spot best = null;
+                var bestAngle = float.MaxValue;
+                foreach (var spot in m_memory.Sorted())
+                {
+                    var to = spot.Position - m_head.position;
+                    var distance = to.magnitude;
+                    if (distance < 0.15f || distance > (spot.User ? UserMarkerRange : MemoryMarkerRange))
+                    {
+                        continue;
+                    }
+                    // A little wider up close, where a few cm are many degrees
+                    var limit = Mathf.Max(TargetAngleDeg, Mathf.Atan2(0.12f, distance) * Mathf.Rad2Deg);
+                    var angle = Vector3.Angle(m_head.forward, to);
+                    if (angle < limit && angle < bestAngle)
+                    {
+                        best = spot;
+                        bestAngle = angle;
+                    }
+                }
+                if (best != null)
+                {
+                    m_target = best;
+                    m_targetSeenAt = Time.time;
+                }
+                else if (Time.time - m_targetSeenAt > TargetHoldSeconds)
+                {
+                    m_target = null;
+                }
+            }
+
+            if (Time.time < m_nextAim || m_raycast == null)
+            {
+                return;
+            }
+            m_nextAim = Time.time + AimInterval;
+            var hit = m_raycast.Raycast(new Ray(m_head.position, m_head.forward));
+            if (hit.HasValue && Vector3.Distance(hit.Value, m_head.position) < AimRange)
+            {
+                // Smoothed a little: the depth map is noisy, the crosshair shouldn't jitter
+                m_aim = m_aimValid && Time.time - m_aimAt < 0.3f ? Vector3.Lerp(m_aim, hit.Value, 0.5f) : hit.Value;
+                m_aimValid = true;
+                m_aimAt = Time.time;
+            }
+        }
+
+        /// <summary>A small crosshair on the real surface you look at: where MARK will put a marker.</summary>
+        private void UpdateCrosshair(bool show)
+        {
+            var visible = show && TryGetAim(out _) && (Target == null || Frozen);
+            if (m_crosshair.gameObject.activeSelf != visible)
+            {
+                m_crosshair.gameObject.SetActive(visible);
+            }
+            if (!visible)
+            {
+                return;
+            }
+            var to = m_aim - m_head.position;
+            var distance = Mathf.Max(0.3f, to.magnitude);
+            var size = 2f * distance * Mathf.Tan(1.6f * Mathf.Deg2Rad);
+            m_crosshair.SetPositionAndRotation(m_aim, Quaternion.LookRotation(to.sqrMagnitude > 1e-4f ? to : m_head.forward, Vector3.up));
+            m_crosshair.localScale = Vector3.one * (size / MarkerUnits);
+            var color = NvStyle.WithAlpha(NvStyle.Accent, Frozen ? 0.95f : 0.55f);
+            foreach (var bar in m_crosshairBars)
+            {
+                bar.color = color;
+            }
+        }
+
+        private void BuildCrosshair()
+        {
+            var go = new GameObject("ScanCrosshair", typeof(RectTransform), typeof(Canvas));
+            go.transform.SetParent(transform, false);
+            var canvas = go.GetComponent<Canvas>();
+            canvas.renderMode = RenderMode.WorldSpace;
+            NvStyle.Crisp(canvas);
+            canvas.sortingOrder = 87;
+            m_crosshair = (RectTransform)go.transform;
+            m_crosshair.sizeDelta = new Vector2(MarkerUnits, MarkerUnits);
+            // Four short ticks around an empty middle, so the point itself stays visible
+            m_crosshairBars = new Image[4];
+            for (var i = 0; i < 4; i++)
+            {
+                var bar = NvStyle.Solid("Tick", m_crosshair, NvStyle.Accent);
+                var vertical = i % 2 == 1;
+                bar.rectTransform.sizeDelta = vertical ? new Vector2(4f, 26f) : new Vector2(26f, 4f);
+                var side = i < 2 ? 1f : -1f;
+                bar.rectTransform.anchoredPosition = vertical ? new Vector2(0f, side * 26f) : new Vector2(side * 26f, 0f);
+                m_crosshairBars[i] = bar;
+            }
+            go.SetActive(false);
         }
 
         private bool NearLiveBox(ObjectMemory.Spot spot)
@@ -584,7 +798,7 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             return false;
         }
 
-        private void Place(int index, Vector3 position, string text, Color color, float alpha)
+        private void Place(int index, Vector3 position, string text, Color color, float alpha, bool targeted, bool own)
         {
             while (m_markers.Count <= index)
             {
@@ -598,7 +812,7 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             var toMarker = position - m_head.position;
             var distance = toMarker.magnitude;
             // Same apparent size at any distance
-            var size = 2f * Mathf.Max(0.3f, distance) * Mathf.Tan(MarkerAngleDeg * 0.5f * Mathf.Deg2Rad);
+            var size = 2f * Mathf.Max(0.3f, distance) * Mathf.Tan(MarkerAngleDeg * 0.5f * Mathf.Deg2Rad) * (targeted ? 1.3f : 1f);
             marker.Root.SetPositionAndRotation(position,
                 Quaternion.LookRotation(toMarker.sqrMagnitude > 1e-4f ? toMarker : m_head.forward, Vector3.up));
             marker.Root.localScale = Vector3.one * (size / MarkerUnits);
@@ -610,7 +824,10 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             marker.Core.color = c;
             marker.Stem.color = NvStyle.WithAlpha(color, alpha * 0.6f);
             marker.Label.color = c;
-            marker.Label.text = text;
+            marker.Label.text = targeted ? $"[ {text} ]" : text;
+            // The user's own markers: a square instead of a diamond
+            marker.Diamond.rectTransform.localRotation = own ? Quaternion.identity : marker.Diamond.rectTransform.localRotation;
+            marker.Core.rectTransform.localRotation = Quaternion.Euler(0f, 0f, own ? 0f : 45f);
         }
 
         private Marker BuildMarker()

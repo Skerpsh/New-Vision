@@ -169,8 +169,8 @@ namespace PassthroughCameraSamples.MultiObjectDetection
                 return;
             }
 
-            // The browser has the input to itself
-            if (BrowserPanel.IsOpen)
+            // The browser and the virtual keyboard have the input to themselves
+            if (BrowserPanel.IsOpen || NvKeyboard.IsOpen)
             {
                 m_view.SetReticleVisible(false);
                 m_dwellTime = 0f;
