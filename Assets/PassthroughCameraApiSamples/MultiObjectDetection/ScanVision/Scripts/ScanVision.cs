@@ -50,6 +50,14 @@ namespace PassthroughCameraSamples.MultiObjectDetection
         private static readonly int s_pingId = Shader.PropertyToID("_PingRadius");
         private static readonly int s_pingGlowId = Shader.PropertyToID("_PingGlow");
         private static readonly int s_depthReadyId = Shader.PropertyToID("_DepthReady");
+        private static readonly int s_depthTextureId = Shader.PropertyToID("_EnvironmentDepthTexture");
+        private static readonly int s_depthTexelId = Shader.PropertyToID("_NvDepthTexel");
+        private static readonly int s_fadeNearId = Shader.PropertyToID("_FadeNear");
+        private static readonly int s_fadeFarId = Shader.PropertyToID("_FadeFar");
+
+        // The grid in the air: lattice nodes per axis around the head (odd, so the head sits in the middle cell)
+        private const int LatticeMaxNodes = 25;
+        private const float LatticeRange = 4.5f;   // m, how far the air grid reaches (also capped by the node count)
 
         private readonly List<Matrix4x4> m_reprojection = new();
         private readonly Matrix4x4[] m_inverse = { Matrix4x4.identity, Matrix4x4.identity };
@@ -65,6 +73,10 @@ namespace PassthroughCameraSamples.MultiObjectDetection
 
         private Transform m_sphere;
         private Material m_material;
+        private Transform m_lattice;
+        private Material m_latticeMaterial;
+        private Mesh m_latticeMesh;
+        private float m_latticeCell;
         private OVRPassthroughLayer[] m_passthrough;
 
         private bool m_enabled;
@@ -121,6 +133,7 @@ namespace PassthroughCameraSamples.MultiObjectDetection
                 {
                     m_material.SetFloat(s_cellId, CellSizes[m_cellIndex]);
                 }
+                BuildLattice();
             }
         }
 
@@ -156,6 +169,27 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             m_sphere = sphere.transform;
             m_sphere.gameObject.SetActive(false);
 
+            // The same grid continued through the air, as real line geometry (shader NewVision/ScanLattice)
+            var latticeShader = Resources.Load<Shader>("NewVision/ScanLattice");
+            if (latticeShader != null)
+            {
+                m_latticeMaterial = new Material(latticeShader);
+                var lattice = new GameObject("ScanLattice");
+                lattice.transform.SetParent(transform, false);
+                lattice.AddComponent<MeshFilter>();
+                var latticeRenderer = lattice.AddComponent<MeshRenderer>();
+                latticeRenderer.sharedMaterial = m_latticeMaterial;
+                latticeRenderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+                latticeRenderer.receiveShadows = false;
+                m_lattice = lattice.transform;
+                m_lattice.gameObject.SetActive(false);
+                BuildLattice();
+            }
+            else
+            {
+                Debug.LogError("[NewVision] scan vision: shader NewVision/ScanLattice not found");
+            }
+
             m_markerRoot = new GameObject("ScanMarkers").transform;
             m_markerRoot.SetParent(transform, false);
 
@@ -175,6 +209,92 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             {
                 Destroy(m_material);
             }
+            if (m_latticeMaterial != null)
+            {
+                Destroy(m_latticeMaterial);
+            }
+            if (m_latticeMesh != null)
+            {
+                Destroy(m_latticeMesh);
+            }
+        }
+
+        /// <summary>
+        /// The air grid: every cell edge of a cube of lattice nodes around the head is one segment, drawn as a quad
+        /// that the shader widens to a fixed pixel width. The mesh is built once per cell size and only moved, snapped
+        /// to whole cells, so the lines stay fixed in the room while the head moves.
+        /// </summary>
+        private void BuildLattice()
+        {
+            if (m_lattice == null)
+            {
+                return;
+            }
+            var cell = CellSizes[m_cellIndex];
+            if (m_latticeMesh != null && Mathf.Approximately(cell, m_latticeCell))
+            {
+                return;
+            }
+            m_latticeCell = cell;
+            var half = Mathf.Min((LatticeMaxNodes - 1) / 2, Mathf.CeilToInt(LatticeRange / cell));
+            var nodes = half * 2 + 1;
+            var segments = 3 * nodes * nodes * (nodes - 1);
+            var vertices = new Vector3[segments * 4];
+            var others = new Vector3[segments * 4];
+            var sides = new Vector2[segments * 4];
+            var indices = new int[segments * 6];
+            var v = 0;
+            var k = 0;
+            for (var axis = 0; axis < 3; axis++)
+            {
+                for (var a = -half; a <= half; a++)
+                {
+                    for (var b = -half; b <= half; b++)
+                    {
+                        for (var c = -half; c < half; c++)
+                        {
+                            var start = LatticePoint(axis, a, b, c) * cell;
+                            var end = LatticePoint(axis, a, b, c + 1) * cell;
+                            vertices[v] = start; others[v] = end; sides[v] = new Vector2(-1f, 0f);
+                            vertices[v + 1] = start; others[v + 1] = end; sides[v + 1] = new Vector2(1f, 0f);
+                            vertices[v + 2] = end; others[v + 2] = start; sides[v + 2] = new Vector2(-1f, 1f);
+                            vertices[v + 3] = end; others[v + 3] = start; sides[v + 3] = new Vector2(1f, 1f);
+                            indices[k] = v; indices[k + 1] = v + 1; indices[k + 2] = v + 2;
+                            indices[k + 3] = v + 1; indices[k + 4] = v + 3; indices[k + 5] = v + 2;
+                            v += 4;
+                            k += 6;
+                        }
+                    }
+                }
+            }
+            if (m_latticeMesh == null)
+            {
+                m_latticeMesh = new Mesh { name = "ScanLattice" };
+            }
+            m_latticeMesh.Clear();
+            m_latticeMesh.indexFormat = UnityEngine.Rendering.IndexFormat.UInt32;
+            m_latticeMesh.vertices = vertices;
+            m_latticeMesh.normals = others;
+            m_latticeMesh.uv = sides;
+            m_latticeMesh.SetIndices(indices, MeshTopology.Triangles, 0, false);
+            var extent = half * cell + 1f;
+            m_latticeMesh.bounds = new Bounds(Vector3.zero, Vector3.one * extent * 2f);
+            m_lattice.GetComponent<MeshFilter>().sharedMesh = m_latticeMesh;
+
+            var reach = half * cell;
+            m_latticeMaterial.SetFloat(s_fadeNearId, reach * 0.55f);
+            m_latticeMaterial.SetFloat(s_fadeFarId, reach * 0.95f);
+            Debug.Log($"[NewVision] scan vision: air grid {nodes}^3 nodes, {segments} lines, cell {cell} m, reach {reach:0.0} m");
+        }
+
+        private static Vector3 LatticePoint(int axis, int a, int b, int c)
+        {
+            return axis switch
+            {
+                0 => new Vector3(c, a, b),
+                1 => new Vector3(a, c, b),
+                _ => new Vector3(a, b, c)
+            };
         }
 
         /// <summary>Another ring of light from the head (wrist panel > PING).</summary>
@@ -290,6 +410,22 @@ namespace PassthroughCameraSamples.MultiObjectDetection
                 m_material.SetFloat(s_pingGlowId, m_ping < 0f ? 0f : 1f - Mathf.Clamp01(m_ping / PingRange));
                 m_material.SetFloat(s_depthReadyId, DepthReady ? 1f : 0f);
             }
+            if (m_lattice != null)
+            {
+                if (m_lattice.gameObject.activeSelf != visible)
+                {
+                    m_lattice.gameObject.SetActive(visible);
+                }
+                if (visible)
+                {
+                    PlaceLattice();
+                    m_latticeMaterial.SetVector(s_originId, m_origin);
+                    m_latticeMaterial.SetFloat(s_revealId, m_reveal);
+                    m_latticeMaterial.SetFloat(s_pingId, Mathf.Max(0f, m_ping));
+                    m_latticeMaterial.SetFloat(s_pingGlowId, m_ping < 0f ? 0f : 1f - Mathf.Clamp01(m_ping / PingRange));
+                    m_latticeMaterial.SetFloat(s_depthReadyId, DepthReady ? 1f : 0f);
+                }
+            }
 
             UpdateMarkers(m_enabled && m_reveal > 1f);
         }
@@ -308,6 +444,12 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             {
                 m_sphere.position = m_head.position;
             }
+            PlaceLattice();
+            var depthTexture = Shader.GetGlobalTexture(s_depthTextureId);
+            if (depthTexture != null && depthTexture.width > 0)
+            {
+                m_material.SetVector(s_depthTexelId, new Vector4(1f / depthTexture.width, 1f / depthTexture.height, 0f, 0f));
+            }
             m_reprojection.Clear();
             Shader.GetGlobalMatrixArray(s_reprojectionId, m_reprojection);
             if (m_reprojection.Count < 2)
@@ -320,6 +462,17 @@ namespace PassthroughCameraSamples.MultiObjectDetection
                 m_inverse[i] = m_reprojection[i].inverse;
             }
             Shader.SetGlobalMatrixArray(s_inverseId, m_inverse);
+        }
+
+        /// <summary>The air grid follows the head in whole cells, so its lines never move relative to the room.</summary>
+        private void PlaceLattice()
+        {
+            if (m_lattice == null || m_head == null || m_latticeCell <= 0f)
+            {
+                return;
+            }
+            var p = m_head.position / m_latticeCell;
+            m_lattice.position = new Vector3(Mathf.Round(p.x), Mathf.Round(p.y), Mathf.Round(p.z)) * m_latticeCell;
         }
 
         // ------------------------------------------------------------------ passthrough colour

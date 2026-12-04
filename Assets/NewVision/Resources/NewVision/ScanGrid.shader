@@ -11,11 +11,11 @@ Shader "NewVision/ScanGrid"
 {
     Properties
     {
-        _GridColor ("Grid colour", Color) = (0.45, 0.78, 1, 0.75)
+        _GridColor ("Grid colour", Color) = (0.5, 0.8, 1, 0.38)
         _NodeColor ("Node colour", Color) = (0.85, 0.95, 1, 1)
         _Tint ("Tint (alpha = strength)", Color) = (0.02, 0.07, 0.2, 0.3)
         _Cell ("Cell size, m", Float) = 0.5
-        _LineWidth ("Line width, m", Float) = 0.006
+        _LineWidth ("Line width, m", Float) = 0.0025
         _FadeNear ("Grid fade start, m", Float) = 3.5
         _FadeFar ("Grid fade end, m", Float) = 6.5
         _RevealRadius ("Reveal radius, m", Float) = 0
@@ -61,6 +61,8 @@ Shader "NewVision/ScanGrid"
             float4x4 _EnvironmentDepthReprojectionMatrices[2];
             // Their inverses, set by ScanVision right before rendering
             float4x4 _NvDepthInverseReprojection[2];
+            // One texel of the depth map (1 / width, 1 / height), set by ScanVision
+            float4 _NvDepthTexel;
 
             fixed4 _GridColor;
             fixed4 _NodeColor;
@@ -93,6 +95,15 @@ Shader "NewVision/ScanGrid"
                 return saturate((_RevealRadius - r) / 0.35);
             }
 
+            // World point of the real surface at one spot of the depth map
+            float3 SurfacePoint(float2 uv, int eye)
+            {
+                float depth = UNITY_SAMPLE_TEX2DARRAY_LOD(_EnvironmentDepthTexture, float3(saturate(uv), eye), 0).r;
+                depth = clamp(depth, 1e-5, 0.9999);
+                float4 world = mul(_NvDepthInverseReprojection[eye], float4(float3(saturate(uv), depth) * 2.0 - 1.0, 1.0));
+                return world.xyz / world.w;
+            }
+
             fixed4 frag(v2f i) : SV_Target
             {
                 UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(i);
@@ -106,9 +117,22 @@ Shader "NewVision/ScanGrid"
                 valid *= step(1e-5, depth) * step(depth, 0.9999);
                 depth = clamp(depth, 1e-5, 0.9999);
 
-                // World point of the real surface seen through this pixel
+                // World point of the real surface seen through this pixel. The depth map is far coarser than the
+                // view, so on its own the grid would follow its texel steps (stair steps, crawling lines): the point is
+                // averaged with four neighbours a texel away, each only if it lies on the same surface (edge-aware).
                 float4 world = mul(_NvDepthInverseReprojection[eye], float4(float3(saturate(uv), depth) * 2.0 - 1.0, 1.0));
-                float3 p = world.xyz / world.w;
+                float3 p0 = world.xyz / world.w;
+                float dist0 = length(p0 - _WorldSpaceCameraPos);
+                float2 t = _NvDepthTexel.xy * 1.25;
+                float3 sum = p0 * 2.0;
+                float weight = 2.0;
+                float3 q;
+                float w;
+                q = SurfacePoint(uv + float2(t.x, 0), eye);  w = step(length(q - p0), 0.04 * dist0 + 0.02); sum += q * w; weight += w;
+                q = SurfacePoint(uv - float2(t.x, 0), eye);  w = step(length(q - p0), 0.04 * dist0 + 0.02); sum += q * w; weight += w;
+                q = SurfacePoint(uv + float2(0, t.y), eye);  w = step(length(q - p0), 0.04 * dist0 + 0.02); sum += q * w; weight += w;
+                q = SurfacePoint(uv - float2(0, t.y), eye);  w = step(length(q - p0), 0.04 * dist0 + 0.02); sum += q * w; weight += w;
+                float3 p = sum / weight;
                 float dist = length(p - _WorldSpaceCameraPos);
 
                 // Surface normal from the neighbouring pixels; edges between near and far things are faded out
@@ -120,9 +144,11 @@ Shader "NewVision/ScanGrid"
 
                 // Distance (m) to the nearest cell plane on each axis, anti-aliased by the pixel's size in the world
                 float3 g = abs(frac(p / _Cell + 0.5) - 0.5) * _Cell;
+                // A line thinner than a pixel is drawn one pixel wide and fainter instead, so it doesn't break up
                 float3 aa = max(fwidth(p), 1e-5);
                 float3 halfWidth = max(_LineWidth * 0.5, aa * 0.5);
-                float3 lines = 1.0 - smoothstep(halfWidth, halfWidth + aa * 1.5, g);
+                float3 coverage = saturate(_LineWidth / (2.0 * halfWidth));
+                float3 lines = (1.0 - smoothstep(halfWidth - aa * 0.5, halfWidth + aa * 0.5, g)) * coverage;
                 // Planes facing the same way as the surface would light it up whole: leave them out
                 float3 axisWeight = saturate((1.0 - abs(n)) * 4.0);
                 lines *= axisWeight;
@@ -135,10 +161,8 @@ Shader "NewVision/ScanGrid"
                 float inside = Revealed(r);
                 edge *= valid;
                 float fade = 1.0 - smoothstep(_FadeNear, _FadeFar, dist);
-                // A slow shimmer travelling outward, so the grid feels alive without blinking
-                float shimmer = 0.8 + 0.2 * sin(_Time.y * 2.2 - r * 2.5);
 
-                float gridAlpha = saturate(grid * _GridColor.a * shimmer + node * 0.6) * fade * edge * inside;
+                float gridAlpha = saturate(grid * _GridColor.a + node * 0.25) * fade * edge * inside;
 
                 // Ping ring: a band of light on the real surfaces, moving outward from where the scan started
                 float ringT = (r - _PingRadius) / max(_PingWidth, 1e-3);
