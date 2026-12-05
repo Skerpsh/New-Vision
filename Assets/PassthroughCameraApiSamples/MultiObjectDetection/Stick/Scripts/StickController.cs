@@ -27,6 +27,9 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             var memory = root.AddComponent<ObjectMemory>();
             memory.Init(ui, head, stick);
             controls.Memory = memory;
+            var scan = root.AddComponent<ScanVision>();
+            scan.Init(ui, memory, head, stick);
+            controls.Scan = scan;
             var speech = root.AddComponent<SpeechRecognizer>();
             root.AddComponent<SubtitleView>().Init(speech, head);
             controls.Speech = speech;
