@@ -3,36 +3,84 @@
 
 using System;
 using System.Collections.Generic;
+using System.IO;
 using UnityEngine;
 using UnityEngine.UI;
 
 namespace PassthroughCameraSamples.MultiObjectDetection
 {
     /// <summary>
-    /// Object memory: remembers where each kind of object was last seen (from the confirmed detections, a few places per
-    /// class) and leads you back to one chosen on the wrist panel (GENERAL > FIND): HUD brackets on the spot, a chevron at
-    /// the edge of the view while it's behind you, and when the detector sees it again: FOUND, the marker turns green and the
-    /// stick on the headset beeps. Memory lasts for the session (positions are in this session's tracking space).
+    /// Object memory: the user's own markers (put in SPECTRE, on a spot or on a detected object) and leading you back to
+    /// one chosen on the wrist panel (VISION > FIND): HUD brackets on the spot, a chevron at the edge of the view while
+    /// it's behind you, and for a marker on a detected object, FOUND when the detector sees that kind of object there
+    /// again (the marker turns green, the stick shows it, no beep). While searching, the marker and the chevron blink
+    /// faster the closer you get ("hot-cold"). Nothing is remembered automatically.
+    /// Markers survive restarts: they are stored relative to a Meta spatial anchor saved on the headset, and in
+    /// persistentDataPath/object_memory.json. On launch the saved anchors are localized again; the markers of a room the
+    /// headset can't find right now stay in the file until it can.
     /// </summary>
     public class ObjectMemory : MonoBehaviour
     {
         public class Spot
         {
             public string Name;
-            public Vector3 Position;
             public float LastSeen;
             public float Score;
+            /// <summary>Placed by the user (SPECTRE markers). Nothing else is remembered any more; kept for old saves.</summary>
+            public bool User;
+            /// <summary>The detector class of the object the marker was put on ("" for a plain spot): FIND reports
+            /// FOUND when the detector sees that class there again.</summary>
+            public string Class = "";
+
+            /// <summary>The spatial anchor the place is stored relative to (null until one is ready).</summary>
+            public OVRSpatialAnchor Anchor;
+            public Vector3 Local;
+
+            public Vector3 Position
+            {
+                get => Anchor != null ? Anchor.transform.TransformPoint(Local) : Local;
+                set => Local = Anchor != null ? Anchor.transform.InverseTransformPoint(value) : value;
+            }
+        }
+
+        [Serializable]
+        private class SavedSpot
+        {
+            public string name;
+            public string anchor;
+            public float x, y, z;
+            public long seen;   // unix seconds
+            public float score;
+            public bool user;
+            public string cls;
+        }
+
+        [Serializable]
+        private class SavedMemory
+        {
+            public int version = 1;
+            public string home;   // the anchor new places go to, kept even with no places on it
+            public List<SavedSpot> spots = new();
         }
 
         private const float RecordInterval = 0.3f;
-        private const float MergeRadius = 0.6f;
-        private const int MaxPerClass = 3;
-        private const int MaxSpots = 80;
         private const float FoundViewAngle = 30f;
         private const float ArrowAngle = 22f;
         private const float FoundHoldSeconds = 3f;
         private const float MarkerUnits = 100f;
         private const float MarkerAngleDeg = 4f;
+
+        // Hot-cold: blink rate by distance to the remembered place (log scale between the two)
+        private const float BlinkNear = 0.5f;
+        private const float BlinkFar = 8f;
+        private const float BlinkFastHz = 6f;
+        private const float BlinkSlowHz = 0.7f;
+        private const float BlinkDimAlpha = 0.12f;
+
+        // Persistence
+        private const string FileName = "object_memory.json";
+        private const float SaveInterval = 10f;
+        private const float LocalizeTimeout = 15f;
 
         private readonly List<Spot> m_spots = new();
         private readonly List<Spot> m_sorted = new();
@@ -42,6 +90,15 @@ namespace PassthroughCameraSamples.MultiObjectDetection
         private float m_nextRecord;
 
         private float m_foundAt = -10f;
+        private float m_blinkPhase;
+
+        // Persistence: the anchor new places are stored against, and saved places whose anchor isn't localized
+        private OVRSpatialAnchor m_home;
+        private readonly List<SavedSpot> m_pending = new();
+        private bool m_loaded;
+        private bool m_dirty;
+        private float m_nextSave;
+        private string m_path;
 
         // HUD
         private RectTransform m_marker;
@@ -73,6 +130,8 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             m_stick = stick;
             NvStyle.EnsureTheme();
             BuildHud();
+            m_path = Path.Combine(Application.persistentDataPath, FileName);
+            Restore();
         }
 
         /// <summary>Remembered places, the most recently seen first.</summary>
@@ -95,16 +154,72 @@ namespace PassthroughCameraSamples.MultiObjectDetection
 
         public void Clear()
         {
+            var waiting = new HashSet<Guid>();
+            foreach (var saved in m_pending)
+            {
+                if (Guid.TryParse(saved.anchor, out var uuid))
+                {
+                    _ = waiting.Add(uuid);
+                }
+            }
             m_spots.Clear();
+            m_pending.Clear();
             Target = null;
+            m_dirty = true;
+            Save();
+            EraseUnusedAnchors(waiting, true);
         }
+
+        /// <summary>A marker of the user's own at a point in the room (scan vision > MARK). Kept until deleted.</summary>
+        public Spot AddUser(string name, Vector3 position, string objectClass = "")
+        {
+            var spot = new Spot { Name = name, Anchor = m_home, LastSeen = Time.time, Score = 1f, User = true, Class = objectClass ?? "" };
+            spot.Position = position;
+            m_spots.Add(spot);
+            m_dirty = true;
+            m_nextSave = 0f;
+            Debug.Log($"[NewVision] memory: user marker '{name}' at {position}");
+            return spot;
+        }
+
+        /// <summary>A new name for a marker.</summary>
+        public void Rename(Spot spot, string name)
+        {
+            if (spot == null || string.IsNullOrWhiteSpace(name))
+            {
+                return;
+            }
+            Debug.Log($"[NewVision] memory: '{spot.Name}' renamed to '{name}'");
+            spot.Name = name;
+            spot.User = true;
+            m_dirty = true;
+            m_nextSave = 0f;
+        }
+
+        public void Remove(Spot spot)
+        {
+            if (spot == null || !m_spots.Remove(spot))
+            {
+                return;
+            }
+            if (Target == spot)
+            {
+                Target = null;
+            }
+            Debug.Log($"[NewVision] memory: '{spot.Name}' deleted");
+            m_dirty = true;
+            m_nextSave = 0f;
+        }
+
+        public bool Contains(Spot spot) => spot != null && m_spots.Contains(spot);
 
         public float DistanceTo(Spot spot) => m_head != null ? Vector3.Distance(m_head.position, spot.Position) : 0f;
 
         public static string Age(Spot spot)
         {
             var seconds = Time.time - spot.LastSeen;
-            return seconds < 10f ? "NOW" : seconds < 60f ? $"{seconds:0}S" : seconds < 3600f ? $"{seconds / 60f:0}M" : $"{seconds / 3600f:0}H";
+            return seconds < 10f ? "NOW" : seconds < 60f ? $"{seconds:0}S" : seconds < 3600f ? $"{seconds / 60f:0}M" :
+                seconds < 86400f ? $"{seconds / 3600f:0}H" : $"{seconds / 86400f:0}D";
         }
 
         private void Update()
@@ -119,66 +234,39 @@ namespace PassthroughCameraSamples.MultiObjectDetection
                 Record();
             }
             Guide();
+            if (m_dirty && m_loaded && Time.time >= m_nextSave)
+            {
+                Save();
+            }
         }
+
+        private void OnApplicationPause(bool paused)
+        {
+            if (paused)
+            {
+                Save();
+            }
+        }
+
+        private void OnApplicationQuit() => Save();
 
         // ------------------------------------------------------------------ memory
 
+        /// <summary>
+        /// Nothing is remembered automatically any more (the user asked for markers of their own only): this just counts
+        /// the confirmed detections in view and checks whether a searched marker's object is seen again.
+        /// </summary>
         private void Record()
         {
             var inView = 0;
             foreach (var box in m_ui.m_boxDrawn)
             {
-                if (!box.Confirmed || string.IsNullOrEmpty(box.ClassName))
+                if (box.Confirmed && !string.IsNullOrEmpty(box.ClassName))
                 {
-                    continue;
+                    inView++;
                 }
-                inView++;
-                var position = box.TargetPosition;
-                Spot same = null;
-                var count = 0;
-                Spot oldest = null;
-                foreach (var spot in m_spots)
-                {
-                    if (spot.Name != box.ClassName)
-                    {
-                        continue;
-                    }
-                    count++;
-                    if (oldest == null || spot.LastSeen < oldest.LastSeen)
-                    {
-                        oldest = spot;
-                    }
-                    if (same == null && Vector3.Distance(spot.Position, position) < MergeRadius)
-                    {
-                        same = spot;
-                    }
-                }
-                if (same != null)
-                {
-                    same.Position = Vector3.Lerp(same.Position, position, 0.5f);
-                    same.LastSeen = Time.time;
-                    same.Score = Mathf.Max(same.Score * 0.9f, box.Score);
-                    continue;
-                }
-                if (count >= MaxPerClass && oldest != null)
-                {
-                    _ = m_spots.Remove(oldest);
-                }
-                m_spots.Add(new Spot { Name = box.ClassName, Position = position, LastSeen = Time.time, Score = box.Score });
             }
             InView = inView;
-            while (m_spots.Count > MaxSpots)
-            {
-                var oldest = m_spots[0];
-                foreach (var spot in m_spots)
-                {
-                    if (spot.LastSeen < oldest.LastSeen && spot != Target)
-                    {
-                        oldest = spot;
-                    }
-                }
-                _ = m_spots.Remove(oldest);
-            }
             CheckFound();
         }
 
@@ -191,7 +279,9 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             }
             foreach (var box in m_ui.m_boxDrawn)
             {
-                if (!box.Confirmed || box.ClassName != Target.Name)
+                // A marker put on a detected object: that class seen again near the spot (it may have been moved a little)
+                if (!box.Confirmed || string.IsNullOrEmpty(Target.Class) || box.ClassName != Target.Class ||
+                    Vector3.Distance(box.TargetPosition, Target.Position) > 1.5f)
                 {
                     continue;
                 }
@@ -204,13 +294,264 @@ namespace PassthroughCameraSamples.MultiObjectDetection
                 Target.LastSeen = Time.time;
                 m_foundAt = Time.time;
                 Debug.Log($"[NewVision] memory: found {Target.Name}");
+                m_dirty = true;
                 if (m_stick != null && m_stick.Connected)
                 {
-                    _ = m_stick.Send("LOG FOUND " + Target.Name.ToUpperInvariant());
-                    _ = m_stick.Send("BEEP");
+                    _ = m_stick.Send("LOG FOUND " + Target.Name.ToUpperInvariant());   // no beep: the search is visual only
                 }
                 Found?.Invoke(Target);
                 return;
+            }
+        }
+
+        // ------------------------------------------------------------------ persistence (spatial anchors)
+
+        /// <summary>Reads the saved places, localizes their anchors and picks (or creates) the anchor for new places.</summary>
+        private async void Restore()
+        {
+            try
+            {
+                var saved = Load();
+                var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                var uuids = new HashSet<Guid>();
+                var expired = new HashSet<Guid>();
+                if (Guid.TryParse(saved.home, out var home))
+                {
+                    _ = uuids.Add(home);
+                }
+                foreach (var spot in saved.spots)
+                {
+                    if (!Guid.TryParse(spot.anchor, out var uuid))
+                    {
+                        continue;
+                    }
+                    // Places remembered automatically by older versions are dropped (their anchor too, if unused)
+                    if (spot.user)
+                    {
+                        m_pending.Add(spot);
+                        _ = uuids.Add(uuid);
+                    }
+                    else
+                    {
+                        _ = expired.Add(uuid);
+                    }
+                }
+                expired.ExceptWith(uuids);
+                if (expired.Count > 0)
+                {
+                    EraseUnusedAnchors(expired, false);   // a month unseen: forget the place and its anchor
+                }
+                Debug.Log($"[NewVision] memory: {m_pending.Count} saved places, {uuids.Count} anchors");
+
+                if (uuids.Count > 0)
+                {
+                    var unbound = new List<OVRSpatialAnchor.UnboundAnchor>();
+                    var load = await OVRSpatialAnchor.LoadUnboundAnchorsAsync(uuids, unbound);
+                    if (!load.Success)
+                    {
+                        Debug.LogWarning($"[NewVision] memory: loading anchors failed {load.Status}");
+                    }
+                    foreach (var anchor in unbound)
+                    {
+                        var localized = anchor.Localized || await anchor.LocalizeAsync(LocalizeTimeout);
+                        if (!localized || this == null)
+                        {
+                            Debug.Log($"[NewVision] memory: anchor {anchor.Uuid} not here, its places wait");
+                            continue;
+                        }
+                        var bound = NewAnchorObject("MemoryAnchor").AddComponent<OVRSpatialAnchor>();
+                        anchor.BindTo(bound);
+                        RestoreFrom(bound);
+                    }
+                }
+
+                if (this == null)
+                {
+                    return;
+                }
+                if (m_home == null)
+                {
+                    m_home = await CreateHome();
+                }
+                if (m_home != null)
+                {
+                    // Places seen before the anchor was ready move onto it
+                    foreach (var spot in m_spots)
+                    {
+                        if (spot.Anchor == null)
+                        {
+                            var world = spot.Position;
+                            spot.Anchor = m_home;
+                            spot.Position = world;
+                        }
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"[NewVision] memory: restore failed: {e.Message}");
+            }
+            m_loaded = true;
+            m_dirty = true;
+        }
+
+        /// <summary>Brings back the saved places of one localized anchor.</summary>
+        private void RestoreFrom(OVRSpatialAnchor anchor)
+        {
+            var id = anchor.Uuid.ToString();
+            var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            var restored = 0;
+            for (var i = m_pending.Count - 1; i >= 0; i--)
+            {
+                var saved = m_pending[i];
+                if (saved.anchor != id)
+                {
+                    continue;
+                }
+                m_pending.RemoveAt(i);
+                m_spots.Add(new Spot
+                {
+                    Name = saved.name,
+                    Anchor = anchor,
+                    Local = new Vector3(saved.x, saved.y, saved.z),
+                    LastSeen = Time.time - (now - saved.seen),
+                    Score = saved.score,
+                    User = saved.user,
+                    Class = saved.cls ?? ""
+                });
+                restored++;
+            }
+            // The closest localized anchor keeps the new places, so one room keeps one anchor
+            if (m_home == null || Vector3.Distance(anchor.transform.position, m_head.position) <
+                Vector3.Distance(m_home.transform.position, m_head.position))
+            {
+                m_home = anchor;
+            }
+            Debug.Log($"[NewVision] memory: anchor {id} localized, {restored} places back");
+        }
+
+        private async OVRTask<OVRSpatialAnchor> CreateHome()
+        {
+            var go = NewAnchorObject("MemoryAnchor");
+            var forward = Vector3.ProjectOnPlane(m_head.forward, Vector3.up);
+            go.transform.SetPositionAndRotation(m_head.position,
+                Quaternion.LookRotation(forward.sqrMagnitude > 1e-4f ? forward : Vector3.forward, Vector3.up));
+            var anchor = go.AddComponent<OVRSpatialAnchor>();
+            if (!await anchor.WhenLocalizedAsync() || anchor == null)
+            {
+                Debug.LogWarning("[NewVision] memory: anchor creation failed, places last for this session only");
+                return null;
+            }
+            var save = await anchor.SaveAnchorAsync();
+            if (!save.Success)
+            {
+                Debug.LogWarning($"[NewVision] memory: saving the anchor failed {save.Status} (USE_ANCHOR_API permission?)");
+                return null;
+            }
+            Debug.Log($"[NewVision] memory: new anchor {anchor.Uuid}");
+            return anchor;
+        }
+
+        private GameObject NewAnchorObject(string name)
+        {
+            // Not under this object: an anchor must not inherit any parent transform
+            var go = new GameObject(name);
+            go.transform.SetParent(null, false);
+            return go;
+        }
+
+        private SavedMemory Load()
+        {
+            try
+            {
+                if (File.Exists(m_path))
+                {
+                    return JsonUtility.FromJson<SavedMemory>(File.ReadAllText(m_path)) ?? new SavedMemory();
+                }
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"[NewVision] memory: can't read {FileName}: {e.Message}");
+            }
+            return new SavedMemory();
+        }
+
+        private void Save()
+        {
+            if (!m_loaded || string.IsNullOrEmpty(m_path))
+            {
+                return;   // not before the saved places are read back, or they'd be overwritten
+            }
+            m_dirty = false;
+            m_nextSave = Time.time + SaveInterval;
+            var data = new SavedMemory { home = m_home != null && m_home.Created ? m_home.Uuid.ToString() : null };
+            data.spots.AddRange(m_pending);
+            var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            foreach (var spot in m_spots)
+            {
+                if (spot.Anchor == null || !spot.Anchor.Created)
+                {
+                    continue;   // no anchor yet: can't be found again after a restart
+                }
+                data.spots.Add(new SavedSpot
+                {
+                    name = spot.Name,
+                    anchor = spot.Anchor.Uuid.ToString(),
+                    x = spot.Local.x,
+                    y = spot.Local.y,
+                    z = spot.Local.z,
+                    seen = now - (long)Mathf.Max(0f, Time.time - spot.LastSeen),
+                    score = spot.Score,
+                    user = spot.User,
+                    cls = spot.Class
+                });
+            }
+            try
+            {
+                var temp = m_path + ".tmp";
+                File.WriteAllText(temp, JsonUtility.ToJson(data));
+                if (File.Exists(m_path))
+                {
+                    File.Delete(m_path);
+                }
+                File.Move(temp, m_path);
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"[NewVision] memory: can't write {FileName}: {e.Message}");
+            }
+        }
+
+        /// <summary>Erases saved anchors no place needs: the loaded ones except the current one (after CLEAR) and the given ids.</summary>
+        private async void EraseUnusedAnchors(HashSet<Guid> uuids, bool loadedToo)
+        {
+            var anchors = new List<OVRSpatialAnchor>();
+            foreach (var anchor in loadedToo ? FindObjectsByType<OVRSpatialAnchor>(FindObjectsSortMode.None) : Array.Empty<OVRSpatialAnchor>())
+            {
+                if (anchor != m_home && anchor.name == "MemoryAnchor")
+                {
+                    anchors.Add(anchor);
+                }
+            }
+            if (anchors.Count == 0 && uuids.Count == 0)
+            {
+                return;
+            }
+            try
+            {
+                var result = await OVRSpatialAnchor.EraseAnchorsAsync(anchors, uuids);
+                Debug.Log($"[NewVision] memory: erased {anchors.Count + uuids.Count} anchors: {result.Status}");
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"[NewVision] memory: erasing anchors failed: {e.Message}");
+            }
+            foreach (var anchor in anchors)
+            {
+                if (anchor != null)
+                {
+                    Destroy(anchor.gameObject);
+                }
             }
         }
 
@@ -234,13 +575,17 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             var distance = toTarget.magnitude;
             var label = $"{Target.Name.ToUpperInvariant()} // {(TargetFound ? "FOUND" : distance.ToString("0.0") + "M")}";
 
-            // Brackets on the remembered spot, the same angular size at any distance, breathing while searching
+            // Hot-cold: blinks faster the closer you are, steady once found
+            var heat = Mathf.InverseLerp(Mathf.Log(BlinkFar), Mathf.Log(BlinkNear), Mathf.Log(Mathf.Max(0.05f, distance)));
+            m_blinkPhase = (m_blinkPhase + Mathf.Lerp(BlinkSlowHz, BlinkFastHz, heat) * Time.deltaTime) % 1f;
+            var blink = TargetFound || m_blinkPhase < 0.5f ? color : NvStyle.WithAlpha(color, BlinkDimAlpha);
+
+            // Brackets on the remembered spot, the same angular size at any distance
             SetActive(m_marker, true);
             var markerSize = 2f * Mathf.Max(0.3f, distance) * Mathf.Tan(MarkerAngleDeg * 0.5f * Mathf.Deg2Rad);
             m_marker.SetPositionAndRotation(Target.Position, Quaternion.LookRotation(toTarget.sqrMagnitude > 1e-4f ? toTarget : m_head.forward, Vector3.up));
             m_marker.localScale = Vector3.one * (markerSize / MarkerUnits);
-            m_markerBrackets.rectTransform.localScale = Vector3.one * (TargetFound ? 1f : 1f + 0.12f * Mathf.Sin(Time.time * 5f));
-            m_markerBrackets.color = color;
+            m_markerBrackets.color = blink;
             m_markerTag.color = color;
             m_markerText.text = label;
             m_markerTag.rectTransform.sizeDelta = new Vector2(m_markerText.preferredWidth + 24f, 34f);
@@ -269,7 +614,7 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             m_arrow.localScale = Vector3.one * 0.0009f;
             foreach (var bar in m_chevron)
             {
-                bar.color = color;
+                bar.color = blink;
             }
             m_arrowText.text = $"{Target.Name.ToUpperInvariant()} {distance:0.0}M";
             m_arrowText.color = color;
@@ -326,6 +671,7 @@ namespace PassthroughCameraSamples.MultiObjectDetection
             go.transform.SetParent(transform, false);
             var canvas = go.GetComponent<Canvas>();
             canvas.renderMode = RenderMode.WorldSpace;
+            NvStyle.Crisp(canvas);
             canvas.sortingOrder = order;
             return (RectTransform)go.transform;
         }
